@@ -1,5 +1,6 @@
 //! Keeps a standalone install up to date: every few hours the daemon looks for a newer release and, if there is one,
-//! installs it over its own binary (with install.sh, or install.ps1 on Windows, checksum verified) and restarts on it.
+//! installs it over its own binary (with the install.sh, or install.ps1 on Windows, it shipped with, which checks the
+//! archive's checksum before running it) and restarts on it.
 //! Off with `auto_update = false`; never for builds run from a source tree, nor for the build the Reason CLI pins
 //! (in `~/.reason/bin`), which updates with the CLI.
 
@@ -41,13 +42,16 @@ async fn update() -> Result<Option<String>> {
     let dir = crate::util::current_exe()?.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let exe = dir.join(format!("{}{}", crate::AGENT_NAME, std::env::consts::EXE_SUFFIX));
     let waiting = crate::migrate::waiting(&exe);
-    let mut cmd = tokio::process::Command::from(crate::installer(&dir));
-    cmd.stdin(std::process::Stdio::null())
+    let mut cmd = crate::util::no_window(tokio::process::Command::from(crate::installer(&dir)));
+    // The install script then leaves this binary in place unless the release's is newer. (`upgrade`, run by hand,
+    // may put the same version back.)
+    cmd.env("REASON_NETWORK_NEWER_THAN", env!("CARGO_PKG_VERSION"))
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    // In its own process group, so a timeout kills the whole pipeline (curl and the inner sh too). (On Windows the
-    // installer is one PowerShell, which `kill_on_drop` ends.)
+    // In its own process group, so a timeout kills the whole install (its curls too). (On Windows the installer is
+    // one PowerShell, which `kill_on_drop` ends.)
     #[cfg(unix)]
     cmd.process_group(0);
     let child = cmd.spawn()?;
@@ -70,8 +74,10 @@ async fn update() -> Result<Option<String>> {
     if waiting {
         crate::migrate::keep_waiting_copy(&exe);
     }
-    // Restart only on a binary that really is newer (a release tagged without bumping its version must not loop).
-    let installed = tokio::process::Command::new(&exe).arg("--version").kill_on_drop(true).output();
+    // Restart only on a binary that really is newer: the install script refused any other, and should one be there
+    // all the same, a release tagged without bumping its version must not loop.
+    let installed =
+        crate::util::no_window(tokio::process::Command::new(&exe)).arg("--version").kill_on_drop(true).output();
     let installed = tokio::time::timeout(Duration::from_secs(30), installed).await??;
     let installed =
         String::from_utf8_lossy(&installed.stdout).trim().rsplit(' ').next().unwrap_or_default().to_string();
@@ -85,7 +91,7 @@ async fn update() -> Result<Option<String>> {
 async fn latest_version() -> Result<String> {
     let repo = crate::REPO;
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let out = tokio::process::Command::new("curl")
+    let out = crate::util::no_window(tokio::process::Command::new("curl"))
         .args([
             "-fsSLI",
             "--max-time",

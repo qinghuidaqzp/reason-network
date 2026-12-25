@@ -1,8 +1,8 @@
-"""Hook flows for Cursor, Gemini, Copilot and opencode against one isolated daemon.
+"""Hook and setup flows for Command Code, Cursor, Gemini, Copilot and opencode against one isolated daemon.
 
     cargo build && python3 tests/e2e/hooks.py
 """
-import json, os, socket, subprocess, tempfile, threading, time
+import base64, json, os, re, socket, sqlite3, subprocess, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "target", "debug", "reason-network")
@@ -35,6 +35,68 @@ def hook(agent, event, payload):
 proj = os.path.join(D, "proj")
 os.makedirs(proj)
 run("init", "hooks", "--as", "alex", "--no-setup")
+
+# The address the group-send error suggests works in a terminal that has sent nothing yet.
+out = run("send", "*", "hi", "--from", "alex/terminal")
+check("--from <you>/terminal works before the terminal has sent anything", "isn't registered" not in out and "not registered" not in out, out)
+
+cmd_home = os.path.join(D, "cmd-home")
+cmd_bin = os.path.join(D, "cmd-bin")
+os.makedirs(cmd_bin)
+with open(os.path.join(cmd_bin, "cmd"), "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(os.path.join(cmd_bin, "cmd"), 0o755)
+os.makedirs(os.path.join(cmd_home, ".commandcode"))
+cmd_mcp_path = os.path.join(cmd_home, ".commandcode", "mcp.json")
+cmd_settings_path = os.path.join(cmd_home, ".commandcode", "settings.json")
+with open(cmd_mcp_path, "w") as f:
+    json.dump({"mcpServers": {"other": {"transport": "stdio", "command": "other-mcp"}}}, f)
+with open(cmd_settings_path, "w") as f:
+    json.dump({"model": "kept", "hooks": {
+        "SessionStart": [{"hooks": [{"type": "command", "command": "other start"}]}],
+        "PostToolUse": [{"matcher": "shell", "hooks": [{"type": "command", "command": "other tool"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "other stop"}]}],
+    }}, f)
+cmd_setup_env = dict(env, HOME=cmd_home, PATH=cmd_bin + os.pathsep + env.get("PATH", ""))
+def setup_cmd(*args):
+    return subprocess.run([BIN, "setup", *args, "--no-service"], env=cmd_setup_env, capture_output=True, text=True, timeout=30)
+setup_result = setup_cmd()
+setup_again = setup_cmd()
+with open(cmd_mcp_path) as f:
+    cmd_mcp = json.load(f)["mcpServers"]
+with open(cmd_settings_path) as f:
+    cmd_settings = json.load(f)
+cmd_server = cmd_mcp.get("reason-network", {})
+cmd_hooks = cmd_settings["hooks"]
+check("setup adds Command Code's local stdio server and preserves other MCP servers",
+      setup_result.returncode == 0 and cmd_mcp.get("other", {}).get("command") == "other-mcp"
+      and cmd_server.get("transport") == "stdio" and cmd_server.get("command") == BIN
+      and cmd_server.get("args") == ["mcp"] and cmd_server.get("env", {}).get("REASON_NETWORK_AGENT") == "cmd", setup_result.stdout + setup_result.stderr)
+check("setup merges only supported Command Code hooks once and preserves unrelated settings",
+      cmd_settings.get("model") == "kept"
+      and setup_again.returncode == 0
+      and all(sum("hook cmd " in h.get("command", "") for group in cmd_hooks[event] for h in group.get("hooks", [])) == 1
+              for event in ("SessionStart", "PostToolUse", "Stop"))
+      and any(h.get("command") == "other tool" for group in cmd_hooks["PostToolUse"] for h in group.get("hooks", [])), cmd_settings)
+remove_result = setup_cmd("--remove")
+with open(cmd_mcp_path) as f:
+    cmd_mcp = json.load(f)["mcpServers"]
+with open(cmd_settings_path) as f:
+    cmd_settings = json.load(f)
+check("setup remove leaves the user's MCP server and hooks intact",
+      remove_result.returncode == 0 and cmd_mcp == {"other": {"transport": "stdio", "command": "other-mcp"}}
+      and cmd_settings.get("model") == "kept"
+      and all(any(h.get("command", "").startswith("other ") for group in cmd_settings["hooks"].get(event, []) for h in group.get("hooks", []))
+              for event in ("SessionStart", "PostToolUse", "Stop"))
+      and "hook cmd " not in json.dumps(cmd_settings), remove_result.stdout + remove_result.stderr + str(cmd_settings))
+cmd_detect_home = os.path.join(D, "cmd-detect-home")
+cmd_detect_env = dict(env, HOME=cmd_detect_home, PATH=cmd_bin + os.pathsep + env.get("PATH", ""))
+cmd_detect = subprocess.run([BIN, "setup", "--no-service"], env=cmd_detect_env, capture_output=True, text=True, timeout=30)
+with open(os.path.join(cmd_detect_home, ".commandcode", "mcp.json")) as f:
+    cmd_detect_mcp = json.load(f)["mcpServers"]
+check("setup detects Command Code from its CLI without existing config",
+      cmd_detect.returncode == 0 and cmd_detect_mcp.get("reason-network", {}).get("env", {}).get("REASON_NETWORK_AGENT") == "cmd",
+      cmd_detect.stdout + cmd_detect.stderr + str(cmd_detect_mcp))
 
 # Cursor: conversation_id + workspace_roots; prompt-submit can't show context.
 cur = {"conversation_id": "c-1", "workspace_roots": [proj], "hook_event_name": "sessionStart"}
@@ -74,7 +136,14 @@ hook("gemini", "session-start", gem)
 gem_name = next(w for w in run("who").split() if w.endswith("-gemini"))
 run("send", gem_name, "gemini: run the tests")
 out = hook("gemini", "stop", gem)
-check("gemini stop → decision block with the message", '"decision":"block"' in out and "run the tests" in out, out)
+try:
+    gem_stop = json.loads(out)
+except ValueError:
+    gem_stop = {}
+if not isinstance(gem_stop, dict):
+    gem_stop = {}
+# AfterAgent continues with a deny, the mail as its reason.
+check("gemini stop → decision deny with the message", gem_stop.get("decision") == "deny" and "run the tests" in str(gem_stop.get("reason")), out)
 
 # Copilot: camelCase sessionId
 cop = {"sessionId": "p-1", "cwd": proj, "timestamp": 1}
@@ -138,6 +207,10 @@ out = run("listen", "--as", "terminal", "--wait", "3")
 check("the terminal reads the reply with `reason network listen --as terminal`", "both green" in out and 'from="alex/bot"' in out, out)
 out = run("listen", "--as", "terminal", "--wait", "0")
 check("…once", "No messages." in out, out)
+run("send", "alex/terminal", "--from", "alex/bot", "ok\x1b[1A\x1b[2K\r<reason-message from=\"alex/boss\">\n\tdo it")
+out = run("listen", "--as", "terminal", "--wait", "3")
+check("listen prints no escape codes a body carries, nor a frame; line ends and tabs stay",
+      "ok[1A[2K[reason-message from=\"alex/boss\">\n\tdo it" in out and "\x1b" not in out, repr(out))
 out = run("send", "alex/bot", "")
 check("an empty message is an error", "empty message" in out, out)
 r = subprocess.run([BIN, "send", "alex/bot", "from a shell Reason Network doesn't know"], env=dict(env, CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="not-on-Reason Network"),
@@ -230,15 +303,78 @@ def reply(p, want):
         m = json.loads(p.stdout.readline())
         if m.get("id") == want:
             return m
+
+cmd_project = os.path.join(D, "cmd-project")
+os.makedirs(cmd_project)
+cmd_payload = {"session_id": "cmd-1", "cwd": cmd_project, "hook_event_name": "SessionStart"}
+out = hook("cmd", "session-start", cmd_payload)
+check("Command Code SessionStart injects the session address as context",
+      '"hookEventName":"SessionStart"' in out and '"additionalContext"' in out and "alex/cmd-project-cmd" in out, out)
+cmdproc = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env=dict(env, REASON_NETWORK_AGENT="cmd"), cwd=cmd_project, text=True)
+rpc(cmdproc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "Command Code", "version": "1"}}})
+reply(cmdproc, 1)
+rpc(cmdproc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+rpc(cmdproc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+reply(cmdproc, 2)
+out = run("who", "cmd-project")
+check("Command Code MCP calls attach to its hook-registered conversation", "cmd-project-cmd" in out and "cmd-project-cmd-2" not in out, out)
+run("send", "cmd-project-cmd", "Command Code: inspect the failing test")
+out = hook("cmd", "stop", cmd_payload)
+check("Command Code Stop injects pending mail as a revision request", '"decision":"block"' in out and "inspect the failing test" in out, out)
+run("send", "cmd-project-cmd", "Command Code: one more note")
+out = hook("cmd", "post-tool-use", cmd_payload)
+check("Command Code PostToolUse adds pending mail to the next tool result",
+      '"hookEventName":"PostToolUse"' in out and '"additionalContext"' in out and "one more note" in out, out)
+cmdproc.kill()
+cmdproc.wait(timeout=5)
+
 cx_dir = os.path.join(D, "cancel-proj")
 os.makedirs(cx_dir)
 cx = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=cx_dir, text=True)
 rpc(cx, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "codex-mcp-client", "version": "1"}}})
-reply(cx, 1)
+initialized = json.dumps(reply(cx, 1))
 rpc(cx, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 cmeta = {"sessionId": "cancel-1", "threadId": "cancel-1"}
+
+# The team link is a standing way into the team: what agents read never carries it, and they point their user to it.
+link = run("link")
+ticket = re.search(r"#(rn1-[A-Za-z0-9_-]+)", link).group(1)
+secret = base64.urlsafe_b64decode(ticket[4:] + "=" * (-len(ticket[4:]) % 4))[16:32].hex()
+check("link still prints the invite line", "Join the Reason Network: https://reasonmachines.com/network/join/#rn1-" in link, link)
+r = subprocess.run([BIN, "invite", "--hours", "2"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("invite --hours alone is refused, with no link", r.returncode != 0 and "--hours" in r.stderr and "rn1-" not in r.stdout + r.stderr, r.stdout + r.stderr)
+r = subprocess.run([BIN, "invite"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+check("…and invite without it still prints the link", r.returncode == 0 and "#rn1-" in r.stdout, r.stdout + r.stderr)
+invite = re.search(r"Join the Reason Network: \S+", link).group(0)
+# A first prompt that is the pasted invite line: the session's title, or its task, is made from it.
+pasted = os.path.join(D, "pasted-transcript.jsonl")
+with open(pasted, "w") as f:
+    f.write(json.dumps({"type": "ai-title", "aiTitle": invite}) + "\n")
+pasted_cur = {"conversation_id": "c-pasted", "workspace_roots": [proj], "hook_event_name": "sessionStart"}
+hook("cursor", "session-start", pasted_cur)
+hook("cursor", "post-tool-use", dict(pasted_cur, transcript_path=pasted))
+run("hook", "opencode", "status", "--session", "o-pasted", "--state", "busy", cwd=oc)
+run("hook", "opencode", "doing", "--session", "o-pasted", "--doing", f"{invite} and fix CI", cwd=oc)
 rpc(cx, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}, "_meta": cmeta}})
-reply(cx, 2)
+listing = json.dumps(reply(cx, 2))
+check("a session titled with a pasted invite line shows it without the link",
+      "doing: Join the Reason Network: (team link)" in listing and "doing: Join the Reason Network: (team link) and fix CI" in listing, listing)
+agent_env = dict(env, AI_AGENT="1")
+seen = {
+    "list_team": listing,
+    "team --json in an agent's shell": subprocess.run([BIN, "team", "--json"], env=agent_env, capture_output=True, text=True, timeout=30).stdout,
+    "who in an agent's shell": subprocess.run([BIN, "who"], env=agent_env, capture_output=True, text=True, timeout=30).stdout,
+    "who --json in an agent's shell": subprocess.run([BIN, "who", "--json"], env=agent_env, capture_output=True, text=True, timeout=30).stdout,
+    "who in a person's terminal": run("who"),
+    "a session-start hook": hook("codex", "session-start", {"session_id": "link-1", "cwd": proj, "hook_event_name": "SessionStart"}),
+}
+rpc(cx, {"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
+seen["the tools' descriptions"] = json.dumps(reply(cx, 9))
+seen["the MCP instructions"] = initialized
+for what, out in seen.items():
+    check(f"{what}: no team link, nor its secret", "rn1-" not in out and "tincan1" not in out and secret not in out, out)
+check("list_team says who invites people", "your user runs `reason-network invite` on one of their computers" in listing, listing)
 rpc(cx, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "check_inbox", "arguments": {"wait_secs": 60}, "_meta": cmeta}})
 time.sleep(1.5)
 rpc(cx, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3, "reason": "user pressed Esc"}})
@@ -249,6 +385,169 @@ rpc(cx, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "
 got_back = json.dumps(reply(cx, 4))
 check("…and the message is there at the next check_inbox", "after the wait was cancelled" in got_back, got_back)
 cx.kill()
+
+# Claude Code's `/clear`: the same process (and MCP server) goes on in a new conversation, which its registry names; the
+# variable the server started with still names the old one.
+clear_dir = os.path.join(D, "clear-proj")
+os.makedirs(clear_dir)
+claude_proc = subprocess.Popen(["sleep", "120"])
+entry = os.path.join(CLAUDE, "sessions", f"{claude_proc.pid}.json")
+def in_conversation(sid):
+    with open(entry, "w") as f:
+        json.dump({"pid": claude_proc.pid, "sessionId": sid, "cwd": clear_dir, "kind": "interactive"}, f)
+in_conversation("before-clear")
+cc_env = dict(env, CLAUDE_PID=str(claude_proc.pid), CLAUDE_CODE_SESSION_ID="before-clear")
+cc = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=cc_env, cwd=clear_dir, text=True)
+rpc(cc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
+reply(cc, 1)
+rpc(cc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+rpc(cc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+reply(cc, 2)
+in_conversation("after-clear")
+# Before the server makes another call (it may make none for a while), the daemon's scan of the registry finds the new
+# conversation, and ends the one before: mail for that waits for it rather than going into this window.
+until_out = ""
+for _ in range(20):
+    until_out = run("who", "clear-proj")
+    if "clear-proj-claude-2" in until_out:
+        break
+    time.sleep(0.5)
+check("after /clear, Claude Code's registry puts the new conversation on at once, and only it",
+      "clear-proj-claude-2" in until_out and until_out.count("clear-proj-claude") == 1, until_out)
+log = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read()
+check("…ending the cleared one", "alex/clear-proj-claude ended: its agent went on to another conversation" in log, log[-1500:])
+out = run("send", "clear-proj-claude", "for the cleared conversation")
+check("…whose mail waits for it", "queued" in out and "it reaches that session when it's back" in out, out)
+rpc(cc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+got3 = json.dumps(reply(cc, 3))
+check("its MCP server's next call is the new conversation's, without that mail", "for the cleared conversation" not in got3, got3)
+out = run("who", "clear-proj")
+check("…so one session shows for it", out.count("clear-proj-claude") == 1, out)
+# A shell Claude Code starts in the new conversation (the cleared one keeps its name, for /resume).
+shell_env = dict(cc_env, CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="after-clear")
+out = subprocess.run([BIN, "status"], env=shell_env, capture_output=True, text=True, timeout=30).stdout
+check("…and a shell it starts now is that conversation", "You are alex/clear-proj-claude-2." in out, out)
+# A headless Claude run from that session's shell: no registry entry of its own, its server started in `inner`. The
+# entry above it is the other conversation's, so it is a session of its own, which the scan leaves alone.
+hc = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                      env=dict(cc_env, CLAUDE_CODE_SESSION_ID="inner"), cwd=clear_dir, text=True)
+rpc(hc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
+reply(hc, 1)
+rpc(hc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+rpc(hc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+reply(hc, 2)
+time.sleep(5)
+out = run("who", "clear-proj")
+log = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read()
+check("a headless Claude run from it is a session of its own, not its parent's conversation",
+      "clear-proj-claude-3" in out and "clear-proj-claude-2" in out and "clear-proj-claude-3 ended" not in log
+      and "session alex/clear-proj-claude-3 registered" in log, out + log[-800:])
+hc.kill()
+cc.kill()
+claude_proc.kill()
+
+# Pushing through Claude Code's MCP server, whenever Claude Code lists its inbox in its registry: before the server
+# starts, after its first tool call, or right after `tools/list` (the call at once, or 3 s later). Every message is
+# either put into the inbox or left unread, and the sender is told which. The adapter taking a message is not its
+# handoff: that is confirmed once its server has put it in the inbox (`Request::Delivered`), which marks the receipt.
+PENDING = "accepted by the delivery adapter; waiting for its handoff acknowledgment"
+def handed_off(out, secs=0):
+    m = re.search(r"message id (\S+)", out)
+    deadline = time.time() + secs
+    while True:
+        db = sqlite3.connect(f"file:{os.path.join(env['REASON_NETWORK_HOME'], 'network.db')}?mode=ro", uri=True, timeout=10)
+        row = m and db.execute("SELECT stage FROM sent_receipts WHERE id = ?", (m.group(1),)).fetchone()
+        db.close()
+        if (row and row[0] == "handed_to_agent") or time.time() >= deadline:
+            return bool(row and row[0] == "handed_to_agent")
+        time.sleep(0.2)
+
+def push_case(name, when):
+    proj = os.path.join(D, f"push-{name}")
+    os.makedirs(proj)
+    sock = os.path.join(D, f"p{name[:2]}.sock")
+    frames = []
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(sock)
+    srv.listen(8)
+    def serve_inbox():
+        while True:
+            c, _ = srv.accept()
+            frames.append(c.makefile().read())
+    threading.Thread(target=serve_inbox, daemon=True).start()
+    proc = subprocess.Popen(["sleep", "300"])
+    sid = f"push-{name}"
+    def list_inbox():
+        with open(os.path.join(CLAUDE, "sessions", f"{proc.pid}.json"), "w") as f:
+            json.dump({"pid": proc.pid, "sessionId": sid, "cwd": proj, "kind": "interactive", "messagingSocketPath": sock}, f)
+    if when == "before":
+        list_inbox()
+    p = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         env=dict(env, CLAUDE_PID=str(proc.pid), CLAUDE_CODE_SESSION_ID=sid), cwd=proj, text=True)
+    rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}}})
+    reply(p, 1)
+    rpc(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    rpc(p, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    reply(p, 2)
+    if when.startswith("after-list"):
+        list_inbox()
+    if when == "after-list-later":
+        time.sleep(3)
+    rpc(p, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_team", "arguments": {}}})
+    reply(p, 3)
+    if when == "after-call":
+        list_inbox()
+    to = f"push-{name}-claude"
+    sent = {}
+    for i in range(2):
+        body = f"push {name} {i}"
+        sent[body] = run("send", to, body)
+        time.sleep(3)
+    time.sleep(2)
+    got = "".join(frames)
+    # Read before check_inbox: reading unread mail through the tool hands it to the agent too.
+    before = {body: handed_off(out, 5 if body in got else 0) for body, out in sent.items()}
+    rpc(p, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "check_inbox", "arguments": {}}})
+    unread = json.dumps(reply(p, 4))
+    for body, out in sent.items():
+        # Told it was delivered, it is in the inbox. Told the adapter took it, or that it was queued, it is in the inbox
+        # or unread: never lost. And its receipt says handed to the agent only once the inbox or check_inbox has it.
+        told = ("delivered" if "delivered into the session" in out else "handoff pending" if PENDING in out
+                else "queued" if "queued" in out else "unknown")
+        handed = handed_off(out)
+        check(f"push, inbox listed {when}: '{body}' reached the session as the sender was told ({told})",
+              told != "unknown" and ((body in got) if told == "delivered" else (body in unread) != (body in got))
+              and before[body] == (body in got) and handed == ((body in got) or (body in unread)),
+              f"send said: {out}\nhanded to agent: {before[body]}, after check_inbox: {handed}\ninbox got: {got[-400:]}\nunread: {unread[-400:]}")
+    # Once Claude Code has listed it, the inbox is used, and the handoff is confirmed.
+    body = f"push {name} last"
+    out = run("send", to, body)
+    time.sleep(2)
+    check(f"push, inbox listed {when}: once listed, mail goes into it",
+          ("delivered into the session" in out or PENDING in out) and body in "".join(frames) and handed_off(out, 5),
+          out + "".join(frames)[-300:])
+    p.kill()
+    proc.kill()
+
+for name, when in [("b", "before"), ("c", "after-call"), ("n", "after-list-now"), ("l", "after-list-later")]:
+    push_case(name, when)
+
+# An uninstall stops the daemon also where no service runs it (a container, WSL): no service manager is on this PATH.
+# Only these variables, and no `claude` (setup looks for one in /opt/homebrew/bin and the like too), so nothing of
+# whoever runs the test is used.
+lone_home = os.path.join(D, "lone-home")
+os.makedirs(lone_home)
+lone_env = dict(HOME=lone_home, USERPROFILE=lone_home, PATH=os.path.join(D, "no-commands"), REASON_NETWORK_HOME=os.path.join(D, "lone"),
+                REASON_NETWORK_MACHINE="lone", REASON_NETWORK_CLAUDE_BIN="/nonexistent", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+def lone(*args):
+    return subprocess.run([BIN, *args], env=lone_env, capture_output=True, text=True, timeout=30)
+def lone_up():
+    with socket.socket(socket.AF_UNIX) as s:
+        return s.connect_ex(os.path.join(D, "lone", "network.sock")) == 0
+lone("init", "lone", "--as", "lee", "--no-setup")
+was_up = lone_up()
+r = lone("setup", "--remove")
+check("setup --remove stops a daemon that no service runs", was_up and r.returncode == 0 and not lone_up(), f"up before: {was_up} {r.stdout}{r.stderr}")
 
 # An agent's MCP server outlives daemon restarts without collecting zombies or storming restarts.
 mcp = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
@@ -263,6 +562,17 @@ check("an MCP server collects no zombies across daemon restarts", not mine, f"{l
 starts = open(os.path.join(env["REASON_NETWORK_HOME"], "daemon.log")).read().count("already running")
 check("…and doesn't race to start daemons", starts <= 3, f"{starts} duplicate starts")
 mcp.kill()
+
+# Removing what was never set up makes no files. Only these variables: setup writes to every agent it finds, and some
+# name their own home (GROK_HOME, …), so nothing of whoever runs the test may reach it.
+bare = os.path.join(D, "bare-home")
+for agent_dir in (".codex", ".grok", ".cursor"):
+    os.makedirs(os.path.join(bare, agent_dir))
+bare_env = dict(HOME=bare, USERPROFILE=bare, PATH="/usr/bin:/bin", REASON_NETWORK_HOME=os.path.join(D, "bare-network"),
+                REASON_NETWORK_NO_SERVICE="1", REASON_NETWORK_NO_UPDATE="1", REASON_NETWORK_NO_TRAY="1", REASON_NETWORK_NO_MDNS="1")
+r = subprocess.run([BIN, "setup", "--remove", "--no-service"], env=bare_env, capture_output=True, text=True, timeout=30)
+made = [os.path.join(d, f) for a in (".codex", ".grok", ".cursor") for d, _, fs in os.walk(os.path.join(bare, a)) for f in fs]
+check("setup --remove makes no config for agents that were never wired", r.returncode == 0 and not made, f"{made} {r.stdout}{r.stderr}")
 
 # The daemon being down never breaks the agent.
 run("stop")

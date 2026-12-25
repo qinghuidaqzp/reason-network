@@ -1,13 +1,16 @@
 #!/bin/sh
-# Installs Reason Network for macOS or Linux: with the Reason CLI (sign in), or on its own (no account).
+# Installs Reason Network for macOS or Linux. In a terminal it first hands over to Reason's own setup
+# (https://reasonmachines.com/install.sh … network: sign in, create or join a network, and get its invite line);
+# otherwise, or when told not to, it installs this engine on its own.
 #
-#   curl -fsSL <this url> | sh                      install, then set up (with Reason, or start or join a team)
+#   curl -fsSL <this url> | sh                      install, then set up
 #   curl -fsSL <this url> | sh -s -- <team link>    install, then join that team
-#   curl -fsSL <this url> | sh -s -- <team link> --as <name>     the same, without questions (for agents)
-#   curl -fsSL <this url> | sh -s -- init <team> --as <name>     install and start a team, without questions
+#   curl -fsSL <this url> | sh -s -- <team link> --as <name>     the same, non-interactive
+#   curl -fsSL <this url> | sh -s -- init <team> --as <name>     install and start a team, non-interactive
 #
 # Environment: REASON_NETWORK_BIN_DIR (default ~/.local/bin), REASON_NETWORK_VERSION (a tag like v0.10.4; default latest), REASON_NETWORK_REPO,
-# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates).
+# REASON_NETWORK_DOWNLOAD_BASE (a mirror serving the release files), REASON_NETWORK_NO_PROMPT (never ask anything: updates),
+# REASON_NETWORK_NEWER_THAN (the version that is running: install only a later one, as the daemon's own updates do).
 set -eu
 
 repo="${REASON_NETWORK_REPO:-reason-machines/reason-network}"
@@ -16,6 +19,18 @@ version="${REASON_NETWORK_VERSION:-latest}"
 
 say() { printf '%s\n' "$*"; }
 die() { say "reason-network install: $*" >&2; exit 1; }
+# Whether version $1 is later than $2, by their first three numbers, each as far as it is digits ("0.12.18-rc1" is 0,
+# 12 and 18; one that is left out is 0). In sh alone: not every machine has awk.
+later() {
+  a="$1." b="$2."
+  for i in 1 2 3; do
+    x="${a%%.*}" y="${b%%.*}"
+    a="${a#*.}" b="${b#*.}"
+    x="${x%%[!0-9]*}" y="${y%%[!0-9]*}"
+    [ "${x:-0}" -eq "${y:-0}" ] || { [ "${x:-0}" -gt "${y:-0}" ]; return; }
+  done
+  return 1
+}
 
 case "$(uname -s)" in
   Darwin) os=apple-darwin ;;
@@ -29,24 +44,19 @@ case "$(uname -m)" in
 esac
 target="$arch-$os"
 
-# Starting fresh in a terminal: Reason first. With it, your Reason workspace is the team (no links to pass around),
-# your agents reach Reason's cloud agents, and the Reason CLI installs and updates this engine. Without it, a team
-# link and no account. Never asked when joining with a link, for agents, or for updates.
+# Starting fresh in a terminal: Reason's setup, the same as `curl -fsSL https://reasonmachines.com/install.sh | bash -s
+# -- network`. You sign in to Reason in your browser, create or join a network there, and this computer's coding agents
+# are set up; it ends with the invite line. Reason's CLI then installs and updates this engine. Never asked when joining
+# with a link, for agents, or for updates.
 if [ $# -eq 0 ] && [ -z "${REASON_NETWORK_NO_PROMPT:-}" ] && [ ! -e "$bin_dir/reason-network" ] && (exec </dev/tty) 2>/dev/null; then
-  say "Use your Reason account? Your workspace becomes the team, no links to pass around."
-  printf 'Answer n for no account and a team link. [Y/n] '
+  say "Reason Network: sign in to Reason in your browser (free: Google, GitHub, Apple or email), then create or join a network."
+  printf 'Use your Reason account? [Y/n] '
   read -r answer </dev/tty || answer=n
   case "$answer" in
     [nN]*) ;;
     *)
-      reason="$(command -v reason || true)"
-      if [ -z "$reason" ]; then
-        installer="$(curl -fsSL https://reasonmachines.com/install.sh)" && printf '%s\n' "$installer" | bash -s -- --minimal --no-login ||
-          die "installing Reason failed; run this again and answer n to go without an account"
-        reason="${REASON_INSTALL_DIR:-${ARA_INSTALL_DIR:-$HOME/.local/bin}}/reason"
-        [ -x "$reason" ] || die "Reason installed, but not at $reason; run: reason network"
-      fi
-      exec "$reason" network </dev/tty
+      installer="$(curl -fsSL https://reasonmachines.com/install.sh)" || die "couldn't reach reasonmachines.com; try again"
+      exec bash -c "$installer" install.sh network </dev/tty
       ;;
   esac
 fi
@@ -72,8 +82,31 @@ else
   got="$(sha256sum "$tmp/reason-network.tar.gz" | cut -d' ' -f1)"
 fi
 [ -n "$want" ] && [ "$want" = "$got" ] || die "checksum mismatch; not installing"
-tar -xzf "$tmp/reason-network.tar.gz" -C "$tmp"
-"$tmp/reason-network" --version >/dev/null 2>&1 || die "the downloaded binary doesn't run here; not installing"
+# As whoever runs this owns it, not as the archive says (releases up to v0.12.3 say 1001): as root, tar otherwise gives it
+# to that owner, which a restricted root (in a user namespace) can't.
+tar --no-same-owner -xzf "$tmp/reason-network.tar.gz" -C "$tmp"
+# macOS knows a program by its code signature when it asks whether it may reach the local network. A build signed by
+# a developer team keeps that answer across updates; an unsigned one is a new program every time. So a signed
+# reason-network is only ever replaced by one its team signed, and no other build is run at all: the signature is
+# verified (the team's name on a build changed since it was signed, or signed by anyone else, proves nothing).
+if [ "$os" = apple-darwin ] && [ -e "$bin_dir/reason-network" ] && command -v codesign >/dev/null 2>&1; then
+  have="$(codesign -dv "$bin_dir/reason-network" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  # A team's id is ten capitals and digits. Anything else there (an unsigned build's "not set" too) names no team, and
+  # is put into no requirement, where it could say something of its own.
+  case "$have" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]*) ;;
+    ??????????) codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$have\"" \
+         "$tmp/reason-network" 2>/dev/null ||
+         die "this build isn't signed by $have, as the installed one is; keeping that one (try again later)" ;;
+  esac
+fi
+new="$("$tmp/reason-network" --version 2>/dev/null)" || die "the downloaded binary doesn't run here; not installing"
+# An update takes only a later version than the one running: a release serving an older build (one with a hole fixed
+# since, say) doesn't get it put back.
+if [ -n "${REASON_NETWORK_NEWER_THAN:-}" ]; then
+  later "${new##* }" "$REASON_NETWORK_NEWER_THAN" ||
+    die "the release is ${new##* }, which is not newer than $REASON_NETWORK_NEWER_THAN; keeping that one"
+fi
 mkdir -p "$bin_dir"
 # A new file moved into place: whatever runs the old one (a hook, an agent's tools) never sees a half-written binary.
 install -m 755 "$tmp/reason-network" "$bin_dir/.reason-network.new"
@@ -89,7 +122,7 @@ esac
 rm -rf "$tmp"
 trap - EXIT INT TERM
 
-# Hand over to reason-network: it asks a few questions (name, invite code, which agents) in your terminal. Under
+# Hand over to reason-network: on its own (without Reason sign-in), it asks a few questions in your terminal. Under
 # `curl | sh` our stdin is the script, so read answers from the terminal itself when there is one.
 # (In a subshell: in dash, Ubuntu's sh, a failed redirection on `:` would end the whole script.)
 if [ -z "${REASON_NETWORK_NO_PROMPT:-}" ] && (exec </dev/tty) 2>/dev/null; then

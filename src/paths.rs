@@ -91,16 +91,7 @@ pub fn socket() -> PathBuf {
 fn pipe_in(home: &Path) -> PathBuf {
     let stem = if stem(home) == LEGACY_NAME { LEGACY_NAME } else { "reason-network" };
     let dir = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-    pipe_for_dir(stem, &dir)
-}
-
-#[cfg(windows)]
-fn pipe_for_dir(stem: &str, dir: &Path) -> PathBuf {
-    let dir = match dir.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        // Stripping only `\\?\` from a UNC path loses its leading backslashes.
-        Some(s) => PathBuf::from(s.strip_prefix(r"UNC\").map_or_else(|| s.to_owned(), |unc| format!(r"\\{unc}"))),
-        None => dir.to_path_buf(),
-    };
+    let dir = dir.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map_or(dir.clone(), PathBuf::from);
     PathBuf::from(format!(r"\\.\pipe\{stem}-{:016x}", hash(&dir)))
 }
 
@@ -118,9 +109,9 @@ fn short_dir(stem: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/{name}-{}", unsafe { libc::getuid() }))
 }
 
-/// Moves state an earlier build left under the old names (see the module docs), once. Every command runs it first;
-/// it costs a stat or two when there is nothing to move. One process moves while the others wait for it, and anything
-/// that goes wrong leaves the old state in place, where [`home`] keeps finding it, to be moved next time.
+/// Moves state an earlier build left under the old names (see the module docs), once. Except for `doctor`, commands
+/// run it first; it costs a stat or two when there is nothing to move. One process moves while the others wait for it,
+/// and anything that goes wrong leaves the old state in place, where [`home`] keeps finding it.
 pub fn migrate() {
     #[cfg(unix)]
     let _ = migrate_unix();
@@ -233,6 +224,11 @@ pub fn log() -> PathBuf {
     home().join("daemon.log")
 }
 
+/// Files that came with messages, one folder per message.
+pub fn inbox() -> PathBuf {
+    home().join("inbox")
+}
+
 pub fn lock() -> PathBuf {
     home().join("daemon.lock")
 }
@@ -247,16 +243,43 @@ pub fn claude_sessions() -> PathBuf {
     claude_dir().join("sessions")
 }
 
-/// Only for you: mode 0700 (on Windows, the profile folder already is).
+/// Only for you: mode 0700, also when it was already there with more (on Windows, the profile folder already is).
 pub fn ensure_home() -> std::io::Result<()> {
+    private_dir(&home())
+}
+
+fn private_dir(path: &Path) -> std::io::Result<()> {
     let mut dir = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-    dir.recursive(true).create(home())
+    dir.recursive(true).create(path)?;
+    // One that was already there may let others in. (A folder `REASON_NETWORK_HOME` names may be someone else's to
+    // change: then it is used as it is, as before.)
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(path)?) & 0o077 != 0 {
+        let _ = crate::util::chmod(path, 0o700);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(unix)]
+    fn the_state_folder_is_only_its_owners_new_or_from_before() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("reason-network-home-{}", ulid::Ulid::generate()));
+        let home = dir.join("network");
+        let mode = || std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        super::private_dir(&home).unwrap();
+        assert_eq!(mode(), 0o700);
+        // One that was already there (made by hand, or by something else) with more: the same.
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::private_dir(&home).unwrap();
+        assert_eq!(mode(), 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[cfg(windows)]
     fn every_spelling_of_the_home_names_one_pipe() {
@@ -267,20 +290,6 @@ mod tests {
         let shouting = format!("{}\\", spelled.to_uppercase());
         assert_eq!(super::pipe_in(&dir), super::pipe_in(std::path::Path::new(&slashes)));
         assert_eq!(super::pipe_in(&dir), super::pipe_in(std::path::Path::new(&shouting)));
-        let canonical = dir.canonicalize().unwrap();
-        let plain = canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
-        let old_pipe = format!(r"\\.\pipe\reason-network-{:016x}", super::hash(std::path::Path::new(plain)));
-        assert_eq!(super::pipe_in(std::path::Path::new(plain)), std::path::PathBuf::from(old_pipe));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn canonical_unc_home_keeps_the_old_pipe_name() {
-        let plain = std::path::Path::new(r"\\server\share\reason-home");
-        let verbatim = std::path::Path::new(r"\\?\UNC\server\share\reason-home");
-        let old_pipe = format!(r"\\.\pipe\reason-network-{:016x}", super::hash(plain));
-        assert_eq!(super::pipe_for_dir("reason-network", verbatim), std::path::PathBuf::from(old_pipe));
-        assert_eq!(super::pipe_for_dir("reason-network", verbatim), super::pipe_for_dir("reason-network", plain));
     }
 }

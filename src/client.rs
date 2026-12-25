@@ -2,11 +2,12 @@
 //! own and re-register their sessions, so a daemon restart is invisible to the agent.
 
 use crate::{ipc, paths, proto::*};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    io,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, Weak,
@@ -19,13 +20,55 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>;
+type Pending = Arc<Mutex<HashMap<u64, PendingCall>>>;
+
+struct PendingCall {
+    tx: oneshot::Sender<Reply>,
+    diagnostics: bool,
+}
+
+#[derive(Debug)]
+pub struct DiagnosticsUnsupported;
+
+impl std::fmt::Display for DiagnosticsUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the network daemon does not support diagnostics")
+    }
+}
+
+impl std::error::Error for DiagnosticsUnsupported {}
+
+fn rejects_diagnostics(reply: &Reply) -> bool {
+    !reply.ok && reply.error.as_deref().is_some_and(|e| e.starts_with("bad request: unknown variant `diagnostics`"))
+}
 
 #[derive(Clone)]
 struct Conn {
     tx: mpsc::UnboundedSender<String>,
     pending: Pending,
     alive: Arc<AtomicBool>,
+    /// The last failure the daemon answered with no request's id: an older daemon can't read a request it doesn't
+    /// know, and says so this way. Told to a call that then gets no answer.
+    unmatched: Arc<Mutex<Option<String>>>,
+}
+
+/// How long a call waits for the daemon's answer, at most: an older daemon never answers a request it doesn't know
+/// (it fails it under no id), and the caller mustn't wait for good. Calls that wait on purpose get that long, and more.
+fn patience(req: &Request) -> Duration {
+    match req {
+        // Up to 10 minutes each, for a message or the person's answer.
+        Request::Inbox { .. } | Request::Ask { .. } => Duration::from_secs(660),
+        // Over the network.
+        Request::CreateTeam { .. }
+        | Request::Join { .. }
+        | Request::Invite { .. }
+        | Request::Link { .. }
+        | Request::Remove { .. }
+        | Request::Leave { .. }
+        | Request::SetRelay { .. }
+        | Request::Proof { .. } => Duration::from_secs(600),
+        _ => Duration::from_secs(120),
+    }
 }
 
 pub struct Link {
@@ -58,25 +101,59 @@ impl Link {
         Ok(serde_json::from_value(v)?)
     }
 
+    /// A bounded local query for interactive views; timed-out requests leave no pending reply behind.
+    #[cfg(all(windows, feature = "desktop"))]
+    pub async fn call_within<T: DeserializeOwned>(self: &Arc<Self>, req: Request, limit: Duration) -> Result<T> {
+        let conn =
+            tokio::time::timeout(limit, self.connect()).await.map_err(|_| anyhow!("daemon connection timed out"))??;
+        let value = self.raw_within(&conn, &req, limit).await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
     pub async fn register(self: &Arc<Self>, reg: SessionReg) -> Result<Registered> {
         let r = self.call(Request::Register { session: reg.clone() }).await?;
-        self.regs.lock().unwrap().insert(reg.key.clone(), reg);
+        remember(&mut self.regs.lock().unwrap(), reg);
         Ok(r)
     }
 
-    pub fn is_registered(&self, key: &str) -> bool {
-        self.regs.lock().unwrap().contains_key(key)
+    /// How a registered session was said to be reached.
+    pub fn registered_tier(&self, key: &str) -> Option<Tier> {
+        self.regs.lock().unwrap().get(key).map(|r| r.tier)
     }
 
     async fn raw(&self, conn: &Conn, req: &Request) -> Result<Value> {
+        self.raw_within(conn, req, patience(req)).await
+    }
+
+    async fn raw_within(&self, conn: &Conn, req: &Request, patience: Duration) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        conn.pending.lock().unwrap().insert(id, tx);
         let line = serde_json::to_string(&Frame { id, body: req })?;
-        conn.tx.send(line).map_err(|_| anyhow!("network daemon connection closed"))?;
-        let reply = rx.await.map_err(|_| anyhow!("network daemon connection closed"))?;
+        let diagnostics = matches!(req, Request::Diagnostics);
+        {
+            let mut pending = conn.pending.lock().unwrap();
+            if !conn.alive.load(Ordering::Relaxed) {
+                bail!("network daemon connection closed");
+            }
+            pending.insert(id, PendingCall { tx, diagnostics });
+        }
+        if conn.tx.send(line).is_err() {
+            conn.pending.lock().unwrap().remove(&id);
+            bail!("network daemon connection closed");
+        }
+        let reply = match tokio::time::timeout(patience, rx).await {
+            Ok(reply) => reply.map_err(|_| anyhow!("network daemon connection closed"))?,
+            Err(_) => {
+                conn.pending.lock().unwrap().remove(&id);
+                let said =
+                    conn.unmatched.lock().unwrap().take().map(|e| format!(" (it said: {e})")).unwrap_or_default();
+                bail!("no answer from the network daemon in {}s{said}; is it an older version?", patience.as_secs())
+            }
+        };
         if reply.ok {
             Ok(reply.result.unwrap_or(Value::Null))
+        } else if diagnostics && rejects_diagnostics(&reply) {
+            Err(DiagnosticsUnsupported.into())
         } else {
             bail!(reply.error.unwrap_or_else(|| "unknown error".into()))
         }
@@ -92,7 +169,13 @@ impl Link {
         let c = self.spawn_io(connect_or_start(self.start).await?);
         let regs: Vec<SessionReg> = self.regs.lock().unwrap().values().cloned().collect();
         for reg in regs {
-            self.raw(&c, &Request::Register { session: reg }).await?;
+            if let Err(e) = self.raw(&c, &Request::Register { session: reg.clone() }).await {
+                // Its folder was turned off meanwhile: it stays off, and the rest reconnect.
+                if e.to_string() != crate::config::OFF_HERE {
+                    return Err(e);
+                }
+                self.regs.lock().unwrap().remove(&reg.key);
+            }
         }
         *slot = Some(c.clone());
         Ok(c)
@@ -101,7 +184,12 @@ impl Link {
     fn spawn_io(self: &Arc<Self>, stream: ipc::Stream) -> Conn {
         let (rd, mut wr) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let conn = Conn { tx, pending: Pending::default(), alive: Arc::new(AtomicBool::new(true)) };
+        let conn = Conn {
+            tx,
+            pending: Pending::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+            unmatched: Default::default(),
+        };
         tokio::spawn(async move {
             while let Some(mut line) = rx.recv().await {
                 line.push('\n');
@@ -110,21 +198,13 @@ impl Link {
                 }
             }
         });
-        let (pending, alive, events, link) =
-            (conn.pending.clone(), conn.alive.clone(), self.events.clone(), Arc::downgrade(self));
+        let (reader, alive, events, link) =
+            (conn.clone(), conn.alive.clone(), self.events.clone(), Arc::downgrade(self));
+        let pending = conn.pending.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(rd).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                if v.get("event").is_some() {
-                    if let (Some(events), Ok(ev)) = (&events, serde_json::from_value::<Event>(v)) {
-                        let _ = events.send(ev);
-                    }
-                } else if let Ok(reply) = serde_json::from_value::<Reply>(v)
-                    && let Some(tx) = pending.lock().unwrap().remove(&reply.id)
-                {
-                    let _ = tx.send(reply);
-                }
+                reader.dispatch(&line, events.as_ref());
             }
             alive.store(false, Ordering::Relaxed);
             pending.lock().unwrap().clear();
@@ -133,6 +213,35 @@ impl Link {
             }
         });
         conn
+    }
+}
+
+impl Conn {
+    /// A line from the daemon: an event, or the reply to a call, which it hands over.
+    fn dispatch(&self, line: &str, events: Option<&mpsc::UnboundedSender<Event>>) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+        if v.get("event").is_some() {
+            if let (Some(events), Ok(ev)) = (events, serde_json::from_value::<Event>(v)) {
+                let _ = events.send(ev);
+            }
+            return;
+        }
+        let Ok(reply) = serde_json::from_value::<Reply>(v) else { return };
+        let mut pending = self.pending.lock().unwrap();
+        // Older daemons reject unknown requests under id 0. Only assign that reply when the connection has
+        // exactly one outstanding call and the rejection names it.
+        let id = if reply.id == 0 && rejects_diagnostics(&reply) && pending.len() == 1 {
+            pending.iter().find(|(_, call)| call.diagnostics).map_or(0, |(&id, _)| id)
+        } else {
+            reply.id
+        };
+        match pending.remove(&id) {
+            Some(call) => {
+                let _ = call.tx.send(reply);
+            }
+            None if !reply.ok => *self.unmatched.lock().unwrap() = reply.error,
+            None => {}
+        }
     }
 }
 
@@ -164,12 +273,17 @@ fn holder(path: &std::path::Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// No daemon is listening on the local socket (or named pipe), rather than replying with an error.
+pub fn daemon_not_running(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<io::Error>()
+        .is_some_and(|e| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
+}
+
 async fn connect_or_start(start: bool) -> Result<ipc::Stream> {
-    if let Ok(s) = ipc::connect().await {
-        return Ok(s);
-    }
-    if !start {
-        bail!("the network daemon isn't running");
+    match ipc::connect().await {
+        Ok(s) => return Ok(s),
+        Err(e) if !start => return Err(e).context("could not connect to the network daemon"),
+        Err(_) => {}
     }
     // One is running (it may be starting or restarting): wait for it rather than start another.
     let mut child = None;
@@ -240,8 +354,78 @@ fn detach(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     cmd.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB).spawn().or_else(|_| cmd.creation_flags(flags).spawn())
 }
 
+/// Remembers a registration, to make again after a reconnect. An agent with an MCP server per session is in one
+/// conversation at a time: a new one (Claude Code's `/clear`) replaces the one before, which must not come back.
+fn remember(regs: &mut HashMap<String, SessionReg>, reg: SessionReg) {
+    if !crate::agent::multiplexed(&reg.agent) {
+        regs.retain(|_, r| r.agent != reg.agent);
+    }
+    regs.insert(reg.key.clone(), reg);
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_request_an_older_daemon_cant_read_fails_instead_of_waiting_for_good() {
+        let link = Link::existing();
+        let (tx, mut sent) = mpsc::unbounded_channel();
+        let conn = Conn {
+            tx,
+            pending: Pending::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+            unmatched: Default::default(),
+        };
+        let req = Request::PushFailed { key: "claude-code:a".into(), ids: vec!["01M".into()] };
+        let call = {
+            let (link, conn) = (link.clone(), conn.clone());
+            tokio::spawn(async move { link.raw_within(&conn, &req, Duration::from_millis(300)).await })
+        };
+        // What 0.12.6 answers: a failure under no request's id.
+        let line = sent.recv().await.unwrap();
+        assert!(line.contains("push_failed"), "{line}");
+        conn.dispatch(r#"{"id":0,"ok":false,"error":"bad request: unknown variant `push_failed`"}"#, None);
+        let e = call.await.unwrap().unwrap_err().to_string();
+        assert!(
+            e.starts_with("no answer from the network daemon") && e.contains("unknown variant `push_failed`"),
+            "{e}"
+        );
+        assert!(conn.pending.lock().unwrap().is_empty());
+        // A reply to its own id still comes through.
+        let call = {
+            let (link, conn) = (link.clone(), conn.clone());
+            tokio::spawn(async move { link.raw_within(&conn, &Request::Team, Duration::from_secs(5)).await })
+        };
+        let line = sent.recv().await.unwrap();
+        let id = serde_json::from_str::<Value>(&line).unwrap()["id"].as_u64().unwrap();
+        conn.dispatch(&serde_json::to_string(&Reply::ok(id, serde_json::json!(7))).unwrap(), None);
+        assert_eq!(call.await.unwrap().unwrap(), serde_json::json!(7));
+    }
+
+    #[test]
+    fn a_reconnect_registers_only_the_conversation_a_server_is_in_now() {
+        let reg = |key: &str, agent: &str| crate::proto::SessionReg {
+            key: key.into(),
+            agent: agent.into(),
+            cwd: "/".into(),
+            agent_session_id: None,
+            pid: None,
+            tier: crate::proto::Tier::Pull,
+            name: None,
+            claude_dir: None,
+        };
+        let mut regs = super::HashMap::new();
+        super::remember(&mut regs, reg("claude-code:before-clear", "claude-code"));
+        super::remember(&mut regs, reg("claude-code:after-clear", "claude-code"));
+        // A shared server (Codex's) serves several at once.
+        super::remember(&mut regs, reg("codex:1", "codex"));
+        super::remember(&mut regs, reg("codex:2", "codex"));
+        let mut keys: Vec<&String> = regs.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["claude-code:after-clear", "codex:1", "codex:2"]);
+    }
+
     #[test]
     fn a_daemon_runs_only_while_it_holds_the_lock() {
         let dir = std::env::temp_dir().join(format!("reason-network-lock-{}", std::process::id()));
