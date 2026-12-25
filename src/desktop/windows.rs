@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use super::model::{self, Command, Snapshot};
 use crate::{
     client::Link,
@@ -43,6 +45,9 @@ enum Update {
 // No Rust UI state is borrowed by callbacks. Forward control events to the owning
 // message loop, so synchronous native callbacks cannot alias a mutable borrow.
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: Windows calls this on the thread that owns `hwnd`, so the handle is live. `lp` is read as a pointer for
+    // two messages only, as each documents it: WM_DPICHANGED's suggested RECT and the MINMAXINFO that
+    // WM_GETMINMAXINFO asks to be filled in, both valid until we return.
     unsafe {
         match message {
             WM_COMMAND => {
@@ -91,6 +96,8 @@ pub fn run() -> Result<()> {
     let (commands, receive) = mpsc::channel(8);
     let (updates, mut incoming) = mpsc::channel(8);
     let task = tokio::spawn(poll(receive, updates));
+    // SAFETY: `ui` holds the window for all of the loop, on the thread that made it. The message is ours, and no call
+    // keeps a pointer to it. Dispatching may run `window_proc`, which touches no Rust state.
     let result = (|| unsafe {
         if SetTimer(ui.window, 1, 100, None) == 0 {
             bail!("Couldn't start the desktop refresh timer");
@@ -154,6 +161,8 @@ struct Ui {
 
 impl Drop for Ui {
     fn drop(&mut self) {
+        // SAFETY: the window and the font are ours. Closing the window has already destroyed it, hence the check; the
+        // font goes last, when no control draws with it.
         unsafe {
             if IsWindow(self.window) != 0 {
                 DestroyWindow(self.window);
@@ -167,6 +176,8 @@ impl Drop for Ui {
 
 impl Ui {
     fn new() -> Result<Self> {
+        // SAFETY: every pointer passed is a static string (`w!`), a struct that outlives its call, or null where the
+        // call allows it. `window_proc` has a window procedure's signature and is there as long as the program.
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let controls =
@@ -182,7 +193,7 @@ impl Ui {
                 hbrBackground: (COLOR_WINDOW + 1) as _,
                 ..Default::default()
             };
-            if RegisterClassW(&class) == 0 {
+            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 bail!("Couldn't register the desktop window");
             }
             let window = CreateWindowExW(
@@ -250,6 +261,8 @@ impl Ui {
     }
 
     fn layout(&mut self) {
+        // SAFETY: the handles are our own window's and its controls', used on the thread that made them. `rect` lives
+        // until its call returns, and the old font is deleted only once every control has the new one.
         unsafe {
             let dpi = GetDpiForWindow(self.window).max(96);
             let scale = |v: i32| v * dpi as i32 / 96;
@@ -338,6 +351,7 @@ impl Ui {
             REFRESH => Command::Refresh {},
             COPY_LINK => Command::CopyTeamLink {},
             COPY_ADDRESS => {
+                // SAFETY: a message without pointers, to our own list. No selection is -1, which no address has.
                 let selected =
                     unsafe { SendMessageW(self.sessions, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
                 let Some(address) = self.addresses.get(selected as usize) else {
@@ -383,6 +397,7 @@ impl Ui {
                             "Connection interrupted — showing the last available directory. Reconnecting…"
                         },
                     );
+                    // SAFETY: takes no pointers; the button is ours.
                     unsafe {
                         EnableWindow(self.copy_link, (online && d.team.is_some()) as i32);
                     }
@@ -410,6 +425,7 @@ impl Ui {
                     }
                 } else {
                     set_text(self.status, snapshot.error.unwrap_or("Connecting…"));
+                    // SAFETY: as above.
                     unsafe {
                         EnableWindow(self.copy_link, 0);
                     }
@@ -423,6 +439,7 @@ impl Ui {
     fn render_sessions(&mut self) {
         let Some(d) = &self.directory else { return };
         let query = get_text(self.search);
+        // SAFETY: a message without pointers, to our own checkboxes.
         let checked = |hwnd| unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as isize };
         let sessions = model::visible_sessions(d, &query, checked(self.working), checked(self.unread));
         let addresses: Vec<String> = sessions.iter().map(|s| s.address.clone()).collect();
@@ -444,6 +461,7 @@ impl Ui {
             })
             .collect();
         if rows != self.session_rows || addresses != self.addresses {
+            // SAFETY: a message without pointers, to our own list.
             let selected = unsafe { SendMessageW(self.sessions, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
             let selected = self.addresses.get(selected as usize).and_then(|a| addresses.iter().position(|b| a == b));
             fill(self.sessions, &rows, selected);
@@ -469,16 +487,19 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 fn set_text(hwnd: HWND, text: &str) {
+    // SAFETY: the text is NUL-terminated and lives until the call returns; the control keeps its own copy.
     unsafe {
         SetWindowTextW(hwnd, wide(&model::display_text(text)).as_ptr());
     }
 }
 fn get_text(hwnd: HWND) -> String {
     let mut text = [0u16; 257];
+    // SAFETY: writes no more than the length passed, which is the buffer's.
     let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
     String::from_utf16_lossy(&text[..len.max(0) as usize])
 }
 fn child(parent: HWND, class: *const u16, text: &str, style: u32, id: usize) -> Result<HWND> {
+    // SAFETY: `class` is a static string at every call, and `text` is NUL-terminated and lives until the call returns.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -503,6 +524,7 @@ fn child(parent: HWND, class: *const u16, text: &str, style: u32, id: usize) -> 
 fn list(parent: HWND, columns: &[&str]) -> Result<HWND> {
     let hwnd =
         child(parent, WC_LISTVIEWW, "", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0)?;
+    // SAFETY: each column and its NUL-terminated title live until their call returns; the list keeps its own copy.
     unsafe {
         SendMessageW(
             hwnd,
@@ -520,6 +542,8 @@ fn list(parent: HWND, columns: &[&str]) -> Result<HWND> {
     Ok(hwnd)
 }
 fn fill(hwnd: HWND, rows: &[Vec<String>], selected: Option<usize>) {
+    // SAFETY: each item and its NUL-terminated text live until their call returns; the list keeps its own copy. The
+    // other messages carry no pointers.
     unsafe {
         let top = SendMessageW(hwnd, LVM_GETTOPINDEX, 0, 0);
         SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
@@ -565,6 +589,8 @@ fn copy(hwnd: HWND, text: &str) -> bool {
         return false;
     }
     let text = wide(text);
+    // SAFETY: the block is allocated for exactly the units written to it, and written only while locked. The clipboard
+    // owns it once SetClipboardData succeeds; on every other path it is still ours, and freed once.
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * size_of::<u16>());
         if memory.is_null() {
@@ -630,5 +656,252 @@ async fn poll(mut commands: mpsc::Receiver<Command>, updates: mpsc::Sender<Updat
         if updates.send(update).await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        desktop::model::tests::directory,
+        proto::{Directory, MachineInfo},
+    };
+
+    const OFFLINE: &str = "Local daemon unavailable";
+
+    // The tests run the real window, never shown, each on its own thread, and read back what its controls hold.
+    fn window() -> (Ui, mpsc::Sender<Command>, mpsc::Receiver<Command>) {
+        let (commands, received) = mpsc::channel(8);
+        (Ui::new().unwrap(), commands, received)
+    }
+
+    fn show(ui: &mut Ui, directory: Option<Directory>, error: Option<&'static str>) {
+        ui.update(Update::Directory(Box::new(Snapshot { directory, error, updated_at: 0 })));
+    }
+
+    fn rows(table: HWND, columns: usize) -> Vec<Vec<String>> {
+        let cell = |row: usize, column: usize| {
+            let mut text = [0u16; 600];
+            let mut item = LVITEMW {
+                iSubItem: column as i32,
+                cchTextMax: text.len() as i32,
+                pszText: text.as_mut_ptr(),
+                ..Default::default()
+            };
+            // SAFETY: the item and its buffer, of the length passed, live until the call returns. The list may point
+            // the item at its own text instead, so that is what's read, as many units as it says.
+            unsafe {
+                let len = SendMessageW(table, LVM_GETITEMTEXTW, row, &mut item as *mut _ as isize);
+                String::from_utf16_lossy(std::slice::from_raw_parts(item.pszText, len as usize))
+            }
+        };
+        // SAFETY: a message without pointers, to our own list.
+        let count = unsafe { SendMessageW(table, LVM_GETITEMCOUNT, 0, 0) } as usize;
+        (0..count).map(|row| (0..columns).map(|column| cell(row, column)).collect()).collect()
+    }
+
+    fn addresses(ui: &Ui) -> Vec<String> {
+        rows(ui.sessions, 1).into_iter().flatten().collect()
+    }
+
+    fn select(ui: &Ui, row: usize) {
+        let item = LVITEMW { state: LVIS_SELECTED, stateMask: LVIS_SELECTED, ..Default::default() };
+        // SAFETY: the item lives until the call returns.
+        unsafe { SendMessageW(ui.sessions, LVM_SETITEMSTATE, row, &item as *const _ as isize) };
+    }
+
+    /// Takes this message from the queue, if `window_proc` posted one: its `wParam`.
+    fn posted(ui: &Ui, message: u32) -> Option<usize> {
+        let mut found = MSG::default();
+        // SAFETY: fills a message of ours from this thread's queue.
+        (unsafe { PeekMessageW(&mut found, ui.window, message, message, PM_REMOVE) } != 0).then_some(found.wParam)
+    }
+
+    /// Does what the controls asked for since, as the message loop does.
+    fn act(ui: &mut Ui, commands: &mpsc::Sender<Command>) {
+        while let Some(wp) = posted(ui, ACTION) {
+            ui.action(wp, commands);
+        }
+    }
+
+    fn click(ui: &mut Ui, id: usize, commands: &mpsc::Sender<Command>) {
+        // SAFETY: a message without pointers, to our own window.
+        unsafe { SendMessageW(ui.window, WM_COMMAND, id, 0) };
+        act(ui, commands);
+    }
+
+    fn check(ui: &mut Ui, id: usize, on: bool, commands: &mpsc::Sender<Command>) {
+        let checkbox = if id == WORKING { ui.working } else { ui.unread };
+        let state = if on { BST_CHECKED } else { BST_UNCHECKED };
+        // SAFETY: a message without pointers, to our own checkbox.
+        unsafe { SendMessageW(checkbox, BM_SETCHECK, state as usize, 0) };
+        click(ui, id, commands);
+    }
+
+    fn link_enabled(ui: &Ui) -> bool {
+        // SAFETY: takes no pointers; the button is ours.
+        unsafe { IsWindowEnabled(ui.copy_link) != 0 }
+    }
+
+    #[test]
+    fn the_window_shows_the_directory() {
+        let (mut ui, ..) = window();
+        let mut d = directory();
+        let machine = |person: &str, machine: &str, is_me, online, link: Option<&str>, rtt_ms| MachineInfo {
+            person: person.into(),
+            machine: machine.into(),
+            endpoint: String::new(),
+            is_me,
+            online,
+            link: link.map(Into::into),
+            rtt_ms,
+            last_seen: None,
+            verified: false,
+            has_proof: false,
+        };
+        d.machines = vec![
+            machine("alice", "pc", true, false, None, None),
+            machine("alice", "laptop", false, false, None, None),
+            machine("bob", "台式机", false, true, Some("direct"), Some(4)),
+        ];
+        show(&mut ui, Some(d), None);
+        assert_eq!(get_text(ui.title), "test — 2 online machines · 3 sessions · 3 unread here");
+        assert_eq!(
+            rows(ui.sessions, 6),
+            [
+                ["alice/项目-codex", "codex", "REASON / feat/desktop", "busy · Review Unicode", "3", "pull"],
+                ["alice/remote", "codex", "REASON / feat/desktop", "idle · Review Unicode", "—", "pull"],
+                ["bob/codex", "codex", "REASON / feat/desktop", "busy · Review Unicode", "—", "pull"],
+            ]
+        );
+        assert_eq!(
+            rows(ui.machines, 4),
+            [["pc", "alice", "Local", "—"], ["laptop", "alice", "Offline", "—"], ["台式机", "bob", "direct", "4 ms"]]
+        );
+    }
+
+    #[test]
+    fn search_and_filters_choose_the_rows() {
+        let (mut ui, commands, _received) = window();
+        show(&mut ui, Some(directory()), None);
+        set_text(ui.search, "REMOTE");
+        act(&mut ui, &commands);
+        assert_eq!(addresses(&ui), ["alice/remote"]);
+        set_text(ui.search, "nobody");
+        act(&mut ui, &commands);
+        assert!(addresses(&ui).is_empty());
+        assert_eq!(get_text(ui.session_label), "No matching sessions — adjust search or filters");
+        set_text(ui.search, "");
+        act(&mut ui, &commands);
+        assert_eq!(addresses(&ui).len(), 3);
+        check(&mut ui, WORKING, true, &commands);
+        assert_eq!(addresses(&ui), ["alice/项目-codex", "bob/codex"]);
+        check(&mut ui, UNREAD, true, &commands);
+        assert_eq!(addresses(&ui), ["alice/项目-codex"]);
+        check(&mut ui, WORKING, false, &commands);
+        check(&mut ui, UNREAD, false, &commands);
+        assert_eq!(addresses(&ui).len(), 3);
+    }
+
+    #[test]
+    fn a_lost_daemon_is_never_shown_as_live() {
+        let (mut ui, ..) = window();
+        show(&mut ui, None, Some(OFFLINE));
+        assert_eq!(get_text(ui.status), OFFLINE);
+        assert!(!link_enabled(&ui));
+        show(&mut ui, Some(directory()), None);
+        assert!(get_text(ui.status).starts_with("Live directory"));
+        assert!(link_enabled(&ui));
+        show(&mut ui, Some(directory()), Some(OFFLINE));
+        assert!(get_text(ui.status).starts_with("Connection interrupted"));
+        assert!(!link_enabled(&ui));
+        assert_eq!(addresses(&ui).len(), 3);
+    }
+
+    #[test]
+    fn the_selected_row_copies_its_exact_address_not_its_label() {
+        let (mut ui, commands, mut received) = window();
+        let mut copied = || match received.try_recv() {
+            Ok(Command::CopyAddress { address }) => Some(address),
+            _ => None,
+        };
+        let mut d = directory();
+        d.sessions[1].address = "alice/a\u{202e}b".into();
+        show(&mut ui, Some(d.clone()), None);
+        assert_eq!(addresses(&ui)[1], "alice/a b");
+
+        click(&mut ui, COPY_ADDRESS, &commands);
+        assert_eq!(copied(), None);
+        assert_eq!(get_text(ui.notice), "Select a session first.");
+
+        select(&ui, 1);
+        click(&mut ui, COPY_ADDRESS, &commands);
+        assert_eq!(copied().as_ref(), Some(&d.sessions[1].address));
+
+        // The selection stays on its session when a refresh moves it to another row.
+        d.sessions.rotate_left(1);
+        show(&mut ui, Some(d.clone()), None);
+        click(&mut ui, COPY_ADDRESS, &commands);
+        assert_eq!(copied().as_ref(), Some(&d.sessions[0].address));
+
+        // And is gone with it, rather than on whichever session took its place.
+        d.sessions.remove(0);
+        show(&mut ui, Some(d), None);
+        click(&mut ui, COPY_ADDRESS, &commands);
+        assert_eq!(copied(), None);
+    }
+
+    fn clipboard(hwnd: HWND) -> Option<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        // SAFETY: the clipboard's block is read only while the clipboard is open and the block locked, and no further
+        // than its size.
+        unsafe {
+            if OpenClipboard(hwnd) == 0 {
+                return None;
+            }
+            let memory = GetClipboardData(CF_UNICODETEXT);
+            let start = if memory.is_null() { null() } else { GlobalLock(memory) as *const u16 };
+            let text = (!start.is_null()).then(|| {
+                let units = std::slice::from_raw_parts(start, GlobalSize(memory) / size_of::<u16>());
+                let text = String::from_utf16_lossy(units.split(|u| *u == 0).next().unwrap_or_default());
+                GlobalUnlock(memory);
+                text
+            });
+            CloseClipboard();
+            text
+        }
+    }
+
+    /// Another program may have the clipboard open for a moment.
+    fn soon<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+        (0..100).find_map(|_| {
+            attempt().or_else(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            })
+        })
+    }
+
+    // The one test that uses the clipboard, which all programs share. It puts back the text it found there.
+    #[test]
+    fn the_clipboard_gets_the_exact_text_or_nothing() {
+        let (mut ui, ..) = window();
+        let before = clipboard(ui.window);
+        let address = "alice/项目 🦀\u{202e}-codex";
+        let copied = soon(|| {
+            ui.update(Update::Copy(address.into(), "Address copied"));
+            (get_text(ui.notice) == "Address copied").then_some(())
+        });
+        let first = soon(|| clipboard(ui.window));
+        ui.update(Update::Copy("alice/codex\0hidden".into(), "Address copied"));
+        let refused = get_text(ui.notice);
+        let second = soon(|| clipboard(ui.window));
+        if let Some(text) = before {
+            soon(|| copy(ui.window, &text).then_some(()));
+        }
+        assert!(copied.is_some());
+        assert_eq!(first.as_deref(), Some(address));
+        assert_eq!(refused, "Clipboard unavailable. Try again.");
+        assert_eq!(second.as_deref(), Some(address));
     }
 }
