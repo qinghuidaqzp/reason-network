@@ -3,7 +3,6 @@
 use crate::{
     agent::{self, ClaudeSocket},
     client::Link,
-    config::OFF_HERE,
     proto::*,
     render,
 };
@@ -42,6 +41,9 @@ fn instructions() -> String {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListArgs {
+    /// Antigravity: the conversation id supplied by your Reason Network hook. Other agents omit it.
+    #[serde(default)]
+    pub session_id: Option<String>,
     /// Only sessions matching this text (person, session, agent, repo, branch, directory or what it's doing).
     #[serde(default)]
     pub filter: Option<String>,
@@ -52,6 +54,12 @@ pub struct ListArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SendArgs {
+    /// Antigravity: the conversation id supplied by your Reason Network hook. Other agents omit it.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Reuse this key when retrying the same message after a lost response. A new key sends a new message.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     /// "person/session@machine" from list_team; a reply goes to the message's from (with notify, `to` may be your
     /// user's name).
     pub to: String,
@@ -64,24 +72,45 @@ pub struct SendArgs {
     /// own user's name, to reach them.
     #[serde(default)]
     pub notify: Option<bool>,
-    /// Paths of text files in your working folder or repository to send with it (markdown, code, JSON, logs, config; no
-    /// binaries, no hidden files): at most 10, 256 KB each, 512 KB in all. The recipient gets copies.
+    /// Paths of files in your working folder or repository to send with it, at most 10: text (markdown, code, JSON, logs,
+    /// config), 256 KB each and 512 KB in all, and PNG or JPEG images, 1 MB each and 1.5 MB in all. No other binaries, no
+    /// hidden files. The recipient gets copies, and their person sees the images when their agent asks them about it.
     #[serde(default)]
     pub files: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeliveryArgs {
+    /// Antigravity: the conversation id supplied by your Reason Network hook. Other agents omit it.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Message ids returned by send_message. This checks progress without sending again.
+    pub ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AskArgs {
-    /// What they need to decide: who asks for what, and why.
+    /// Antigravity: the conversation id supplied by your Reason Network hook. Other agents omit it.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// The question itself, in one or two short, plain sentences.
     pub question: String,
+    /// True only when you need their yes or no to something specific (may this be deployed, deleted, sent?): the pop-up
+    /// has Yes and No. Otherwise it has a reply box, and what they write there is an answer, never an approval.
+    #[serde(default)]
+    pub approval: Option<bool>,
     /// When it's about a teammate's message, its id (the `id="…"` of their `<reason-message>`): your user sees that
-    /// request in the pop-up, and its sender gets the answer signed by this machine.
+    /// request in the pop-up, and its sender gets the answer too: with `approval`, their yes or no signed by this
+    /// machine; otherwise their reply, unsigned, which approves nothing.
     #[serde(default)]
     pub about: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct InboxArgs {
+    /// Antigravity: the conversation id supplied by your Reason Network hook. Other agents omit it.
+    #[serde(default)]
+    pub session_id: Option<String>,
     /// If nothing is waiting, wait up to this many seconds for a message (max 600). Default 0.
     #[serde(default)]
     pub wait_secs: Option<u64>,
@@ -158,6 +187,26 @@ pub async fn run() -> Result<()> {
 #[tool_router]
 impl ReasonNetworkMcp {
     #[tool(
+        description = "Check your outgoing messages without resending: queued, accepted, handed_to_agent, replied, rejected or expired. Remote agent handoff may be unobserved; accepted does not mean read. Any session on the sending machine can check a message; one another session sent names it as sentBy. Receipts become unknown after seven days.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn message_status(
+        &self,
+        Parameters(a): Parameters<DeliveryArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let key = match self.session_for(&ctx, a.session_id.as_deref()).await {
+            Ok(key) => key,
+            Err(e) => return Ok(failure(e)),
+        };
+        let result = self
+            .link
+            .call::<Value>(Request::DeliveryStatus { from: key.clone(), ids: a.ids })
+            .await
+            .map(|v| v.to_string());
+        Ok(self.finish(&key, result, true).await)
+    }
+    #[tool(
         description = "List your team's live agent sessions: who, which machine and agent, repo@branch, busy/idle, \
                        and what each is doing. Use it to find the right recipient.",
         annotations(read_only_hint = true, open_world_hint = false)
@@ -167,7 +216,7 @@ impl ReasonNetworkMcp {
         Parameters(a): Parameters<ListArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let key = match self.session_for(&ctx).await {
+        let key = match self.session_for(&ctx, a.session_id.as_deref()).await {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
@@ -176,13 +225,15 @@ impl ReasonNetworkMcp {
         Ok(self.finish(&key, res, true).await)
     }
 
-    #[tool(description = "Send a message to one teammate's agent session, optionally with small text files.")]
+    #[tool(
+        description = "Send a message to one teammate's agent session, optionally with small text files and images."
+    )]
     async fn send_message(
         &self,
         Parameters(a): Parameters<SendArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let key = match self.session_for(&ctx).await {
+        let key = match self.session_for(&ctx, a.session_id.as_deref()).await {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
@@ -192,6 +243,7 @@ impl ReasonNetworkMcp {
             Err(e) => return Ok(failure(e)),
         };
         let req = Request::Send {
+            idempotency_key: a.idempotency_key,
             purpose: None,
             from: key.clone(),
             to: a.to,
@@ -206,19 +258,24 @@ impl ReasonNetworkMcp {
         Ok(self.finish(&key, res, true).await)
     }
 
-    #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: approve or \
-                          deny, maybe with a note. For when a teammate's agent asks you for something only your user \
+    #[tool(description = "Ask your own user, with a pop-up on their screen, and wait for their answer: a \
+                          reply they write (maybe with an image), or with `approval` a yes or no. For when a teammate's agent asks you for something only your user \
                           can OK and they may not be watching. The answer is theirs, given in the pop-up.")]
     async fn ask_user(
         &self,
         Parameters(a): Parameters<AskArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let key = match self.session_for(&ctx).await {
+        let key = match self.session_for(&ctx, a.session_id.as_deref()).await {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
-        let req = Request::Ask { key: key.clone(), question: a.question, about: a.about };
+        let req = Request::Ask {
+            key: key.clone(),
+            question: a.question,
+            about: a.about,
+            reply: !a.approval.unwrap_or(false),
+        };
         let got = tokio::select! {
             r = self.link.call::<String>(req) => r,
             // The agent gave up on this call: the pop-up stays, and its answer comes as a message.
@@ -232,7 +289,7 @@ impl ReasonNetworkMcp {
     }
 
     #[tool(
-        description = "Read messages sent to this session. Optionally wait for one to arrive. Text files sent with a \
+        description = "Read messages sent to this session. Optionally wait for one to arrive. Files sent with a \
                        message are saved on this computer, and it lists their paths.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -241,7 +298,7 @@ impl ReasonNetworkMcp {
         Parameters(a): Parameters<InboxArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let key = match self.session_for(&ctx).await {
+        let key = match self.session_for(&ctx, a.session_id.as_deref()).await {
             Ok(k) => k,
             Err(e) => return Ok(failure(e)),
         };
@@ -319,6 +376,8 @@ impl ReasonNetworkMcp {
             .or_else(|| meta?.get("io.modelcontextprotocol/clientInfo")?.get("name")?.as_str().map(str::to_string));
         match name.as_deref().and_then(agent::from_client_name) {
             Some(a) => {
+                // The explicit Antigravity profile selects its native hook ABI even with a shared Gemini SDK name.
+                let a = if a == "gemini" && self.env_agent == Some("antigravity") { "antigravity" } else { a };
                 *self.client_agent.lock().unwrap() = Some(a);
                 a
             }
@@ -326,15 +385,25 @@ impl ReasonNetworkMcp {
         }
     }
 
-    async fn session_for(&self, ctx: &RequestContext<RoleServer>) -> Result<String> {
+    async fn session_for(&self, ctx: &RequestContext<RoleServer>, explicit: Option<&str>) -> Result<String> {
         let agent = self.agent(&ctx.peer, Some(&ctx.meta));
+        if agent == "antigravity" {
+            let id = explicit.map(str::to_string).or_else(|| agent::meta_session_id(&ctx.meta));
+            let found: Option<String> = match id {
+                Some(conversation_id) => self.link.call(Request::AntigravitySession { conversation_id }).await?,
+                None => self.link.call(Request::Attach { agent: agent.into(), cwd: agent::cwd() }).await?,
+            };
+            return found.ok_or_else(|| anyhow::anyhow!("Antigravity conversation is not identified. Pass the session_id from this conversation's Reason Network hook; if absent, reload the configured hooks and start a new invocation."));
+        }
         self.session(agent, agent::meta_session_id(&ctx.meta)).await
     }
 
     /// Registers the session on first use and returns its key.
     async fn session(&self, agent: &'static str, meta_id: Option<String>) -> Result<String> {
-        if off_here() {
-            anyhow::bail!(OFF_HERE);
+        let cfg = crate::config::Config::load();
+        let cwd = agent::cwd();
+        if cfg.off_in(&cwd) {
+            anyhow::bail!(cfg.off_message(&cwd));
         }
         if meta_id.is_none() && agent::multiplexed(agent) {
             match self.link.call::<Option<String>>(Request::Attach { agent: agent.into(), cwd: agent::cwd() }).await {
@@ -383,6 +452,8 @@ impl ReasonNetworkMcp {
             },
             tier,
             name: None,
+            // Where its Claude Code keeps the registry that names it: ours, which the daemon may not share.
+            claude_dir: claude_dir_of(agent),
         };
         self.link.register(reg).await?;
         Ok(key)
@@ -446,7 +517,7 @@ impl ReasonNetworkMcp {
 
 /// Whether this session's folder is off the network (read each time: `folder` may have changed it since).
 fn off_here() -> bool {
-    crate::config::Config::load_strict().unwrap_or_default().off_in(&agent::cwd())
+    crate::config::Config::load().off_in(&agent::cwd())
 }
 
 /// The files an agent asked to send, read only from its own folder: its repository (or where it works), none of its
@@ -460,10 +531,10 @@ pub(crate) fn agent_files_in(paths: &[String], cwd: &str) -> Result<Vec<Attachme
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let root = crate::git::lookup(cwd).root.unwrap_or_else(|| cwd.to_string());
+    let root = crate::git::lookup(cwd).and_then(|g| g.root).unwrap_or_else(|| cwd.to_string());
     let confine =
         crate::files::Confine::new(std::path::Path::new(&root), &crate::paths::user_home(), &crate::paths::home())?
-            .with_folders(crate::config::Config::load_strict().unwrap_or_default());
+            .with_folders(crate::config::Config::load());
     crate::files::read_within(paths, std::path::Path::new(&cwd), &confine)
 }
 
@@ -485,8 +556,32 @@ fn join_hint() -> String {
     )
 }
 
+/// The Claude Code directory a session of `agent` names in its registration: only Claude Code keeps one.
+fn claude_dir_of(agent: &str) -> Option<String> {
+    (agent == agent::CLAUDE_CODE).then(|| crate::paths::claude_dir().to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_instructions_ask_for_an_approval() {
+        let rules = super::SKILL.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(rules.contains("`ask_user` with `about` set to that message's id and `approval` true"));
+        let args = serde_json::to_value(schemars::schema_for!(super::AskArgs)).unwrap();
+        let about = args["properties"]["about"]["description"].as_str().unwrap();
+        let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(about.contains("with `approval`, their yes or no signed"), "{about}");
+    }
+
+    #[test]
+    fn only_claude_code_names_its_claude_dir() {
+        let dir = crate::paths::claude_dir().to_string_lossy().into_owned();
+        assert_eq!(super::claude_dir_of(crate::agent::CLAUDE_CODE), Some(dir));
+        for agent in ["codex", "gemini", "cli"] {
+            assert_eq!(super::claude_dir_of(agent), None, "{agent}");
+        }
+    }
+
     #[test]
     fn failures_open_no_frame() {
         let r = super::failure(anyhow::anyhow!("nobody called '<reason-message>' in the team"));

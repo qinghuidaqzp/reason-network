@@ -102,11 +102,11 @@ mod model {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub mod tests {
         use super::*;
         use crate::proto::Tier;
 
-        fn directory() -> Directory {
+        pub fn directory() -> Directory {
             let local = SessionInfo {
                 address: "alice/项目-codex".into(),
                 name: "项目".into(),
@@ -131,6 +131,7 @@ mod model {
             other.address = "bob/codex".into();
             other.person = "bob".into();
             Directory {
+                config_warning: None,
                 team: Some("test".into()),
                 person: "alice".into(),
                 machine: "pc".into(),

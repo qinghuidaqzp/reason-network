@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
 
 mod agent;
+mod antigravity;
 mod bridge;
 mod claude;
 mod client;
@@ -91,19 +92,36 @@ pub fn install_lines(args: &str) -> [String; 2] {
     ]
 }
 
-/// The install script, run without questions, installing into `dir`.
+/// The install script this build shipped with, run without questions, installing into `dir`. Never one from the
+/// download: an update runs nothing from the release until the script has checked the archive's checksum (and, on a
+/// Mac with a signed install, its signature).
 pub fn installer(dir: &std::path::Path) -> std::process::Command {
-    let base = format!("https://github.com/{REPO}/releases/latest/download");
     let mut cmd;
     if cfg!(windows) {
         cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &format!("irm {base}/install.ps1 | iex")]);
+        cmd.args(powershell_args());
     } else {
         cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg(format!("s=\"$(curl -fsSL {base}/install.sh)\" && printf '%s\\n' \"$s\" | sh"));
+        cmd.arg("-c").arg(include_str!("../install.sh")).arg("install.sh");
     }
     cmd.env("REASON_NETWORK_BIN_DIR", dir).env("REASON_NETWORK_NO_PROMPT", "1");
     cmd
+}
+
+/// What PowerShell is given to run install.ps1: as -EncodedCommand (UTF-16LE, base64), so there is no quoting to get
+/// wrong and no execution policy as for a script file. Text output, or PowerShell writes errors as CLIXML when its
+/// output is captured.
+fn powershell_args() -> [String; 6] {
+    let script: Vec<u8> = include_str!("../install.ps1").encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [
+        "-NoProfile",
+        "-NonInteractive",
+        "-OutputFormat",
+        "Text",
+        "-EncodedCommand",
+        &data_encoding::BASE64.encode(&script),
+    ]
+    .map(String::from)
 }
 
 /// The team link: Reason Network's join page, carrying the `ticket`.
@@ -168,6 +186,7 @@ enum Cmd {
     /// Set what the current agent session is doing (run from inside the agent's shell)
     Status {
         doing: Vec<String>,
+        /// Rename this session. Taking an offline conversation's name on this computer brings its waiting mail.
         #[arg(long)]
         name: Option<String>,
     },
@@ -198,9 +217,9 @@ enum Cmd {
         /// A one-time four-word code instead of the link
         #[arg(long)]
         code: bool,
-        /// Hours until it expires
-        #[arg(long, default_value_t = 24)]
-        hours: u64,
+        /// Hours until the one-time code expires (24 if not given; the team link doesn't expire)
+        #[arg(long)]
+        hours: Option<u64>,
     },
     /// Show the team link (anyone with it can join)
     Link {
@@ -306,7 +325,7 @@ enum Cmd {
         /// The session's name; reachable as <you>/<name>
         #[arg(long = "as", default_value = "agent")]
         name: String,
-        /// Give up after this many seconds
+        /// Give up after this many seconds (at most 600)
         #[arg(long, default_value_t = 600)]
         wait: u64,
     },
@@ -316,18 +335,26 @@ enum Cmd {
     Bridge,
     /// Open the Windows desktop directory (build with --features desktop)
     Desktop,
+    /// Run the App-managed Antigravity delivery sidecar
+    #[command(hide = true)]
+    AntigravitySidecar,
     /// The menu bar icon (macOS; the background service starts it)
     #[command(hide = true)]
     Tray,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     migrate::as_ours();
     let cmd = Cli::parse().cmd;
     #[cfg(all(windows, feature = "desktop"))]
     let cmd = cmd.or(Some(Cmd::Desktop));
-    paths::migrate();
+    daemon::runtime::build(matches!(cmd, Some(Cmd::Daemon { .. }))).block_on(command(cmd))
+}
+
+async fn command(cmd: Option<Cmd>) -> Result<()> {
+    if !matches!(cmd, Some(Cmd::Doctor)) {
+        paths::migrate();
+    }
     match cmd {
         Some(Cmd::Daemon { service }) => {
             let r = daemon::run(service).await;
@@ -335,6 +362,7 @@ async fn main() -> Result<()> {
             r
         }
         Some(Cmd::Mcp) => mcp::run().await,
+        Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
         Some(Cmd::Desktop) => desktop::run(),
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
@@ -398,25 +426,26 @@ async fn cli_session(link: &std::sync::Arc<Link>, id: &str, event: &str) -> Resu
         name: Some(id.into()),
         dirs: Vec::new(),
         keep: true,
+        codex_home: None,
     });
     link.call(req).await
 }
 
 /// The folder `<you>/terminal` goes by. Folders that are off are about agent sessions, not the person at the terminal:
 /// in one, theirs goes by no folder. An agent's shell there is an agent's session, and gets nothing.
-fn terminal_cwd(cwd: String, off: bool, agent: bool) -> Result<String> {
+fn terminal_cwd(cwd: String, off: Option<String>, agent: bool) -> Result<String> {
     match (off, agent) {
-        (false, _) => Ok(cwd),
-        (true, false) => Ok("/".into()),
-        (true, true) => bail!(config::OFF_HERE),
+        (None, _) => Ok(cwd),
+        (Some(_), false) => Ok("/".into()),
+        (Some(why), true) => bail!(why),
     }
 }
 
-/// Whether this command runs in a folder that is off: by the agent's project folder, or the shell's own.
-fn here_off() -> bool {
-    let cfg = config::Config::load_strict().unwrap_or_default();
+/// What to say if this command runs in a folder that is off: by the agent's project folder, or the shell's own.
+fn here_off() -> Option<String> {
+    let cfg = config::Config::load();
     let shell = std::env::current_dir().ok().map(|p| p.display().to_string());
-    [Some(agent::cwd()), shell].into_iter().flatten().any(|d| cfg.off_in(&d))
+    [Some(agent::cwd()), shell].into_iter().flatten().find(|d| cfg.off_in(d)).map(|d| cfg.off_message(&d))
 }
 
 fn current_session() -> Option<String> {
@@ -447,8 +476,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Send { to, message, reply_to, fyi, notify, from, files, purpose } => {
             // An agent in a folder that is off sends nothing, as no session (nor its files).
-            if agent_shell() && here_off() {
-                bail!(config::OFF_HERE);
+            if agent_shell()
+                && let Some(why) = here_off()
+            {
+                bail!(why);
             }
             let mut body = message.join(" ");
             if message.is_empty() || body == "-" {
@@ -461,13 +492,14 @@ async fn cli(cmd: Cmd) -> Result<()> {
             let cwd = std::env::current_dir()?;
             // An agent's shell sends no file from a folder that is off, wherever it runs.
             let files = if agent_shell() {
-                files::read_outside(&files, &cwd, &config::Config::load_strict().unwrap_or_default())?
+                files::read_outside(&files, &cwd, &config::Config::load())?
             } else {
                 files::read(&files, &cwd)?
             };
             // Messages come from agent sessions: `--from`'s, this agent's, or from a plain terminal, `<you>/terminal`.
             // An agent shell Reason Network doesn't know (its tools aren't loaded) counts as a terminal.
             let send = |from: String| Request::Send {
+                idempotency_key: None,
                 purpose: purpose.clone(),
                 from,
                 to: to.clone(),
@@ -485,6 +517,10 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 Ok(())
             };
             let explicit = from.is_some();
+            // `--from <you>/terminal`, as the group-send hint above says: the terminal is a session once registered.
+            if from.as_deref().is_some_and(|f| f == "terminal" || f == "cli:terminal" || f.ends_with("/terminal")) {
+                cli_session(&link, "terminal", "stop").await?;
+            }
             let r: SendResult = match from.or_else(current_session) {
                 Some(f) => match link.call(send(f)).await {
                     Err(e) if !explicit && e.to_string().contains("isn't registered") => {
@@ -507,7 +543,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 bail!("run this from inside an agent session's shell");
             };
             let doing = (!doing.is_empty()).then(|| doing.join(" "));
-            let r: Registered = link.call(Request::SetStatus { key, doing, name }).await?;
+            let reclaim = name.is_some();
+            let r: Registered = link.call(Request::SetStatus { key, doing, name, reclaim }).await?;
             println!("You are {}.", r.address);
         }
         Cmd::Init { team, person, no_setup: false, relay: None, proof: None, json: false } if wizard::interactive() => {
@@ -515,6 +552,9 @@ async fn cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Join { invite, person, no_setup: false, proof: None, json: false } if wizard::interactive() => {
             wizard::guided(wizard::onboard(Some(false), None, invite, person)).await?
+        }
+        Cmd::Invite { me: false, code: false, hours: Some(_) } => {
+            bail!("--hours is for a one-time code (--me or --code); the team link doesn't expire")
         }
         Cmd::Invite { me: false, code: false, .. } if wizard::interactive() => wizard::guided(wizard::invite()).await?,
         Cmd::Link { new, json } => {
@@ -589,7 +629,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Invite { me, hours, .. } => {
-            let i: InviteInfo = link.call(Request::Invite { me, hours: hours.clamp(1, 24 * 30) }).await?;
+            let i: InviteInfo = link.call(Request::Invite { me, hours: hours.unwrap_or(24).clamp(1, 24 * 30) }).await?;
             let who = if me { "another machine of yours" } else { "a teammate" };
             println!("One-time code for {who}: {}\n", i.code);
             let [unix, windows] = install_lines(&i.code);
@@ -617,6 +657,8 @@ async fn cli(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Listen { name, wait } => {
+            // The daemon waits no longer than this, so say how long it really was.
+            let wait = wait.min(daemon::MAX_WAIT);
             let id = util::slug(&name);
             if id.is_empty() {
                 bail!("a session name needs letters or digits");
@@ -714,7 +756,14 @@ async fn cli(cmd: Cmd) -> Result<()> {
                 println!("The daemon is not running.");
             }
         }
-        Cmd::Daemon { .. } | Cmd::Mcp | Cmd::Bridge | Cmd::Desktop | Cmd::Hook { .. } | Cmd::Tray | Cmd::Endpoint => {
+        Cmd::Daemon { .. }
+        | Cmd::Mcp
+        | Cmd::Bridge
+        | Cmd::Desktop
+        | Cmd::AntigravitySidecar
+        | Cmd::Hook { .. }
+        | Cmd::Tray
+        | Cmd::Endpoint => {
             unreachable!("handled in main")
         }
     }
@@ -856,11 +905,218 @@ pub async fn stop_daemon() -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn stand_in(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `installer` over a 1.0.0, with a release of 1.0.1 behind a stand-in `curl` that notes each address asked for.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_runs_the_install_script_it_shipped_with_and_no_build_whose_checksum_is_wrong() {
+        use std::process::Command;
+        for right_sum in [true, false] {
+            let root = std::env::temp_dir().join(format!("reason-network-update-{}", ulid::Ulid::generate()));
+            let (fake, release, bin) = (root.join("fake"), root.join("release"), root.join("bin"));
+            for d in [&fake, &release, &bin] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            let (asked, ran) = (root.join("asked"), root.join("ran"));
+            let curl = format!(
+                r##"for a; do case "$a" in *://*) url="$a" ;; esac; done
+echo "$url" >> '{}'
+while [ $# -gt 1 ]; do [ "$1" = -o ] && out="$2"; shift; done
+case "$url" in *.tar.gz) cp '{release}/archive' "$out" ;; *.tar.gz.sha256) cp '{release}/sum' "$out" ;; *) exit 22 ;; esac"##,
+                asked.display(),
+                release = release.display()
+            );
+            stand_in(&fake.join("curl"), &curl);
+            stand_in(&bin.join("reason-network"), "echo 'reason-network 1.0.0'");
+            stand_in(
+                &release.join("reason-network"),
+                &format!("echo ran >> '{}'\necho 'reason-network 1.0.1'", ran.display()),
+            );
+            let pack = "tar -czf archive reason-network && rm reason-network && \
+                        { shasum -a 256 archive 2>/dev/null || sha256sum archive; } > sum";
+            assert!(Command::new("sh").arg("-c").arg(pack).current_dir(&release).status().unwrap().success());
+            if !right_sum {
+                std::fs::write(release.join("sum"), "0".repeat(64)).unwrap();
+            }
+            let out = installer(&bin)
+                .env("PATH", format!("{}:{}", fake.display(), std::env::var("PATH").unwrap()))
+                .env("HOME", &root)
+                .env("REASON_NETWORK_DOWNLOAD_BASE", "https://release.test")
+                .env_remove("REASON_NETWORK_NEWER_THAN")
+                .output()
+                .unwrap();
+            let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+            let ran = ran.exists();
+            let left = Command::new(bin.join("reason-network")).output().unwrap();
+            let (left, said) = (String::from_utf8_lossy(&left.stdout), String::from_utf8_lossy(&out.stderr));
+            std::fs::remove_dir_all(&root).ok();
+            // Only the archive and its checksum are downloaded: no install script, which would run unchecked.
+            assert_eq!(asked.lines().count(), 2, "{asked}{said}");
+            assert!(asked.lines().all(|url| url.contains("/reason-network-") && !url.contains("install")), "{asked}");
+            if right_sum {
+                assert!(out.status.success(), "{said}");
+                assert_eq!(left.trim(), "reason-network 1.0.1");
+            } else {
+                assert!(!out.status.success());
+                assert!(said.contains("checksum mismatch; not installing"), "{said}");
+                assert!(!ran, "a build whose checksum is wrong is never run");
+                assert_eq!(left.trim(), "reason-network 1.0.0");
+            }
+        }
+    }
+
+    /// `installer` into an empty folder on Windows, as the daemon's update and `upgrade` run it: the PowerShell that is
+    /// there, given the built-in install.ps1, with a release at a local address (1.0.1 unless a case says otherwise).
+    /// The release's build notes each time it runs. With the version that is running given, as the daemon's update
+    /// gives it, only a later one is installed.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_update_installs_a_later_release_whose_checksum_matches_and_runs_no_other() {
+        use std::io::{Read, Write};
+        use std::process::Command;
+        // The installer adds the folder to the user's PATH, for good: only where the machine is thrown away after.
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("reason-network-update-{}", ulid::Ulid::generate()));
+        let (release, archive) = (root.join("release"), root.join("release.zip"));
+        std::fs::create_dir_all(&release).unwrap();
+        // Built and packed as tests/install_windows.ps1 does.
+        let build = "$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -TypeDefinition $env:RN_TEST_SOURCE -OutputAssembly $env:RN_TEST_BUILD -OutputType ConsoleApplication
+[IO.File]::Copy($env:RN_TEST_BUILD, (Join-Path $env:RN_TEST_RELEASE 'reason-network.exe'))
+[IO.Compression.ZipFile]::CreateFromDirectory($env:RN_TEST_RELEASE, $env:RN_TEST_ARCHIVE)";
+        let source = r#"public static class Release {
+    public static void Main() {
+        string ran = System.Environment.GetEnvironmentVariable("RN_TEST_RAN");
+        if (ran != null) System.IO.File.AppendAllText(ran, "ran ");
+        string version = System.Environment.GetEnvironmentVariable("RN_TEST_VERSION");
+        System.Console.WriteLine("reason-network " + (version ?? "1.0.1"));
+    }
+}"#;
+        let encoded: Vec<u8> = build.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let built = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand"])
+            .arg(data_encoding::BASE64.encode(&encoded))
+            .env("RN_TEST_SOURCE", source)
+            .env("RN_TEST_BUILD", root.join("build.exe"))
+            .env("RN_TEST_RELEASE", &release)
+            .env("RN_TEST_ARCHIVE", &archive)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let archive = std::fs::read(&archive).unwrap();
+        let sum = data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, &archive).as_ref());
+
+        // Each case: whether the checksum is right, the release's version, the version the update says is running
+        // (None: `upgrade` by hand), and whether it is installed.
+        for (name, right_sum, version, running, installs) in [
+            ("right", true, "1.0.1", None, true),
+            ("wrong", false, "1.0.1", None, false),
+            ("later", true, "1.0.1", Some("1.0.0"), true),
+            ("same", true, "1.0.1", Some("1.0.1"), false),
+            // By number, not by letter.
+            ("older", true, "1.0.9", Some("1.0.10"), false),
+            // By the numbers alone: what follows them makes a version neither later nor earlier.
+            ("later-rc", true, "1.0.2-rc1", Some("1.0.1"), true),
+            ("same-rc", true, "1.0.1-rc1", Some("1.0.1"), false),
+        ] {
+            let sum = if right_sum { sum.clone() } else { "0".repeat(64) };
+            // The release's download address: the archive and its checksum, to whatever asks, one at a time.
+            let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+            let archive = archive.clone();
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    let (mut asked, mut buf) = (Vec::new(), [0u8; 1024]);
+                    while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => asked.extend_from_slice(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    let asked = String::from_utf8_lossy(&asked);
+                    let path = asked.split_whitespace().nth(1).unwrap_or_default();
+                    let (status, body) = match path {
+                        p if p.ends_with(".zip.sha256") => ("200 OK", sum.as_bytes()),
+                        p if p.ends_with(".zip") => ("200 OK", &archive[..]),
+                        _ => ("404 Not Found", &b""[..]),
+                    };
+                    let head =
+                        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
+                }
+            });
+            let case = root.join(name);
+            let (bin, temp, ran) = (case.join("bin"), case.join("temp"), case.join("ran"));
+            std::fs::create_dir_all(&temp).unwrap();
+            let mut cmd = installer(&bin);
+            cmd.env("REASON_NETWORK_DOWNLOAD_BASE", &base)
+                .env("RN_TEST_RAN", &ran)
+                .env("RN_TEST_VERSION", version)
+                .env("TEMP", &temp)
+                .env("TMP", &temp)
+                .env_remove("REASON_NETWORK_VERSION")
+                .env_remove("REASON_NETWORK_NEWER_THAN")
+                .stdin(std::process::Stdio::null());
+            if let Some(running) = running {
+                cmd.env("REASON_NETWORK_NEWER_THAN", running);
+            }
+            // On its own thread, so that an install that never ends fails the test.
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(cmd.output()));
+            let out =
+                ended.recv_timeout(std::time::Duration::from_secs(300)).expect("the install ended in time").unwrap();
+            let exe = bin.join("reason-network.exe");
+            // PowerShell may break an error's lines anywhere.
+            let said = String::from_utf8_lossy(&out.stderr).to_string();
+            let unbroken: String = said.chars().filter(|c| !c.is_whitespace()).collect();
+            if installs {
+                assert!(out.status.success(), "{name}: {said}");
+                let left = Command::new(&exe).env("RN_TEST_VERSION", version).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), format!("reason-network {version}"), "{name}");
+                assert!(ran.exists(), "{name}: the installer asks the build for its version");
+            } else if right_sum {
+                // It is run to ask its version, and not installed.
+                let running = running.unwrap_or_default();
+                assert!(!out.status.success(), "{name}");
+                let why = format!("thereleaseis{version},whichisnotnewerthan{running};keepingthatone");
+                assert!(unbroken.contains(&why), "{name}: {said}");
+                assert!(ran.exists() && !exe.exists(), "{name}");
+            } else {
+                assert!(!out.status.success());
+                assert!(unbroken.contains("checksummismatch;notinstalling"), "{said}");
+                assert!(!ran.exists(), "a build whose checksum is wrong is never run");
+                assert!(!exe.exists());
+            }
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_windows_update_fits_on_a_command_line() {
+        // Windows runs no command line over 32,767 characters, and install.ps1 goes on it whole, as 8 characters for
+        // every 3 of its own: grown too long it must fail here, not every Windows install's updates. powershell.exe's
+        // own path may take 260 of them.
+        let line = 260 + powershell_args().iter().map(|a| a.len() + 1).sum::<usize>();
+        assert!(line < 32_767, "install.ps1 makes a command line of {line} characters");
+    }
+
     #[test]
     fn in_a_folder_that_is_off_the_terminal_goes_by_no_folder_and_an_agents_shell_gets_nothing() {
-        assert_eq!(terminal_cwd("/work/api".into(), false, true).unwrap(), "/work/api");
-        assert_eq!(terminal_cwd("/work/private".into(), true, false).unwrap(), "/");
-        assert_eq!(terminal_cwd("/work/private".into(), true, true).unwrap_err().to_string(), config::OFF_HERE);
+        let off = Some("why it is off".to_string());
+        assert_eq!(terminal_cwd("/work/api".into(), None, true).unwrap(), "/work/api");
+        assert_eq!(terminal_cwd("/work/private".into(), off.clone(), false).unwrap(), "/");
+        assert_eq!(terminal_cwd("/work/private".into(), off, true).unwrap_err().to_string(), "why it is off");
     }
 
     #[test]

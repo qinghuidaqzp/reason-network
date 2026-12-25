@@ -1,5 +1,5 @@
 //! The local API between the daemon and its clients (`reason network mcp`, the CLI, hooks): one JSON object per line
-//! over `~/.Reason Network/Reason Network.sock`. Requests carry an `id` and get a [`Reply`] with the same id; a connection that
+//! over `~/.reason/network/network.sock`. Requests carry an `id` and get a [`Reply`] with the same id; a connection that
 //! registered sessions also receives [`Event`]s for them.
 
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,10 @@ pub struct SessionReg {
     pub tier: Tier,
     #[serde(default)]
     pub name: Option<String>,
+    /// The Claude Code directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`) of the session's Claude Code, whose registry
+    /// names it. The daemon may run with another's (one started by another profile, or by no Claude at all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +91,10 @@ pub struct HookCall {
     /// Every folder the agent says the session is in (besides `cwd`): one turned off keeps it off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
+    /// The `CODEX_HOME` a Codex session's hooks run with, for `codex queue` and its thread names to use that home's
+    /// app-server and files. Unset: the default home. Older hooks leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_home: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +109,9 @@ pub enum Request {
         doing: Option<String>,
         #[serde(default)]
         name: Option<String>,
+        /// Only an explicit rename may take an offline conversation's name and waiting mail.
+        #[serde(default)]
+        reclaim: bool,
     },
     Who {
         #[serde(default)]
@@ -112,6 +123,9 @@ pub enum Request {
     },
     /// From an agent session: its key (or, for agents that reply through the CLI, its address or name).
     Send {
+        /// Reuse for the same logical send, including after a lost response. Scoped to the sending session.
+        #[serde(default)]
+        idempotency_key: Option<String>,
         /// Local analytics only; never included in the peer message.
         #[serde(default, deserialize_with = "crate::usage::purpose")]
         purpose: Option<String>,
@@ -125,7 +139,7 @@ pub enum Request {
         /// Also pop it up on the person's screen. With it, `to` may be your own user.
         #[serde(default)]
         notify: bool,
-        /// Small text files carried in the message (the client reads them from the sender's paths).
+        /// Small text files and images carried in the message (the client reads them from the sender's paths).
         #[serde(default)]
         files: Vec<Attachment>,
     },
@@ -149,6 +163,9 @@ pub enum Request {
         /// A teammate's message the question is about: shown with it, and sent the answer, signed.
         #[serde(default)]
         about: Option<String>,
+        /// An open question, answered in a reply box: never an approval. Clients from before it ask for a yes or no.
+        #[serde(default)]
+        reply: bool,
     },
     /// The client gave up on this session's `Inbox` or `Ask` wait (the agent cancelled it): end it, and push what it
     /// was waiting for the usual way.
@@ -208,6 +225,19 @@ pub enum Request {
     Team,
     /// Local aggregate counters, read only by clients that opt into usage reporting.
     Usage,
+    /// App-managed Antigravity sidecar subscribes to native delivery events on this connection.
+    AntigravityAttach,
+    /// Resolve an explicit native conversation only after its hook registered it.
+    AntigravitySession {
+        conversation_id: String,
+    },
+    /// Local delivery health, without message contents.
+    Diagnostics,
+    /// Delivery progress for messages sent from this machine, by any of its sessions; never returns their bodies.
+    DeliveryStatus {
+        from: String,
+        ids: Vec<String>,
+    },
     /// The team link, which anyone can use to join; `new` replaces it.
     Link {
         #[serde(default)]
@@ -265,7 +295,7 @@ pub struct Reply {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// For a failure the Reason CLI handles: `name_taken` or `same_account_needs_owner` (see [`error_code`]).
+    /// A proven pre-dispatch send refusal, or a team failure (see [error_code]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }
@@ -277,7 +307,31 @@ impl Reply {
 
     pub fn err(id: u64, e: anyhow::Error) -> Self {
         let error = format!("{e:#}");
-        Reply { id, ok: false, result: None, code: error_code(&error).map(String::from), error: Some(error) }
+        let code = match e.downcast_ref::<SendError>() {
+            Some(send) => send.not_dispatched.then_some("send_not_dispatched"),
+            None => error_code(&error),
+        };
+        Reply { id, ok: false, result: None, code: code.map(String::from), error: Some(error) }
+    }
+}
+
+/// A send's failure phase comes from its side effects, never from its error text.
+#[derive(Debug)]
+pub struct SendError {
+    pub cause: anyhow::Error,
+    pub not_dispatched: bool,
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.cause)
+    }
+}
+
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // Display already carries the cause's first message; keep the remaining chain without repeating it.
+        self.cause.source()
     }
 }
 
@@ -315,6 +369,19 @@ pub struct Approval {
     pub request: String,
     pub note: String,
     pub at: i64,
+    /// The request's images, when it had any. Left out otherwise: an engine from before images checks the signature over
+    /// the fields it knows, and never sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<SeenImages>,
+}
+
+/// Which of a request's images the pop-up showed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeenImages {
+    /// How many came with the request.
+    pub sent: usize,
+    /// The BLAKE3 hash (hex) of each image file it showed.
+    pub shown: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,13 +411,23 @@ pub struct Message {
     pub files: Vec<Attachment>,
 }
 
-/// A small text file carried in a message.
+impl Message {
+    /// Whether its id is one an engine makes: a ULID, as written (one id, in one case).
+    pub fn has_id(&self) -> bool {
+        ulid::Ulid::from_string(&self.id).is_ok_and(|u| u.to_string() == self.id)
+    }
+}
+
+/// A small text file or image carried in a message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub name: String,
     /// The text: on the wire, in the outbox and while held. Empty once it is saved in the recipient's inbox folder.
     #[serde(default)]
     pub content: String,
+    /// A PNG or JPEG image, its `content` in base64. Only for engines that say they take images (`files::IMAGES`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image: bool,
     /// Where it is saved on this computer: only in what the daemon tells its own clients, never taken from a peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -365,6 +442,8 @@ pub struct Registered {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Directory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_warning: Option<String>,
     pub team: Option<String>,
     pub person: String,
     pub machine: String,
@@ -467,6 +546,9 @@ pub struct HookReply {
     /// Their ids, to acknowledge with `Delivered` once shown.
     #[serde(default)]
     pub ids: Vec<String>,
+    /// Whether the hook should say who the session is on Reason Network. `None` from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -498,7 +580,8 @@ pub struct SendResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Recipient {
     pub address: String,
-    /// `pushed`, `queued` or `inbox`.
+    /// What became of it: `delivered`, `pushed`, `queued`, `held`, `retry`, `refused` or `accepted`, and
+    /// `notified` or `not notified` for a pop-up to the person.
     pub state: String,
     pub note: String,
 }
@@ -519,6 +602,20 @@ pub struct Unread {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_names_its_codex_home_and_an_older_hook_leaves_it_out() {
+        let old = serde_json::json!({"op": "hook", "agent": "codex", "event": "start", "session_id": "t1"});
+        let Request::Hook(h) = serde_json::from_value(old).unwrap() else { panic!("a hook") };
+        assert_eq!(h.codex_home, None);
+        let new = serde_json::json!({"op": "hook", "agent": "codex", "event": "start", "session_id": "t1",
+            "codex_home": "/work/.codex-b"});
+        let Request::Hook(h) = serde_json::from_value(new).unwrap() else { panic!("a hook") };
+        assert_eq!(h.codex_home.as_deref(), Some("/work/.codex-b"));
+        // Without one, nothing new goes to an older daemon.
+        let v = serde_json::to_value(Request::Hook(HookCall { codex_home: None, ..h })).unwrap();
+        assert!(v.get("codex_home").is_none());
+    }
 
     #[test]
     fn the_team_reply_names_the_team_by_id_and_name() {
@@ -563,5 +660,26 @@ mod tests {
         // Anything else, and every success, has none.
         assert_eq!(reply("this sign-in proof expired; sign in again").get("code"), None);
         assert_eq!(serde_json::to_value(Reply::ok(7, serde_json::json!(1))).unwrap().get("code"), None);
+    }
+
+    #[test]
+    fn send_codes_follow_the_typed_phase_and_preserve_the_error_chain() {
+        for not_dispatched in [true, false] {
+            let cause = anyhow::anyhow!("disk full").context("saving receipt");
+            let text = format!("{cause:#}");
+            let error: anyhow::Error = SendError { cause, not_dispatched }.into();
+            assert_eq!(format!("{error:#}"), text);
+            let reply = serde_json::to_value(Reply::err(7, error)).unwrap();
+            assert_eq!(reply["error"], text);
+            assert_eq!(reply.get("code").and_then(Value::as_str), not_dispatched.then_some("send_not_dispatched"));
+        }
+        // A send failure cannot acquire a team or retry code from text in an underlying error.
+        for text in ["send_not_dispatched", "alex is already in this team", crate::team::SAME_ACCOUNT] {
+            let error = SendError { cause: anyhow::anyhow!(text), not_dispatched: false };
+            let reply = serde_json::to_value(Reply::err(7, error.into())).unwrap();
+            assert_eq!(reply["error"], text);
+            assert_eq!(reply.get("code"), None);
+        }
+        assert_eq!(Reply::err(7, anyhow::anyhow!("send_not_dispatched")).code, None);
     }
 }
