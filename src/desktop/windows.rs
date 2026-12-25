@@ -54,7 +54,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 PostMessageW(hwnd, ACTION, wp, lp);
                 0
             }
-            WM_SIZE => {
+            // Dragging the border runs Windows' own message loop, which drops the LAYOUTs posted meanwhile: once more
+            // when it ends.
+            WM_SIZE | WM_EXITSIZEMOVE => {
                 PostMessageW(hwnd, LAYOUT, 0, 0);
                 0
             }
@@ -903,5 +905,14 @@ mod tests {
         assert_eq!(first.as_deref(), Some(address));
         assert_eq!(refused, "Clipboard unavailable. Try again.");
         assert_eq!(second.as_deref(), Some(address));
+    }
+
+    #[test]
+    fn the_window_is_laid_out_again_after_its_border_was_dragged() {
+        let (ui, ..) = window();
+        while posted(&ui, LAYOUT).is_some() {}
+        // SAFETY: a message without pointers, to our own window.
+        unsafe { SendMessageW(ui.window, WM_EXITSIZEMOVE, 0, 0) };
+        assert!(posted(&ui, LAYOUT).is_some());
     }
 }
