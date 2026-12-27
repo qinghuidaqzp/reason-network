@@ -7,7 +7,9 @@ use crate::{
     config::{Config, Policy},
     install_lines, invite,
     proto::*,
-    render, setup, util,
+    render, setup,
+    team::shown_name,
+    util,
 };
 use anyhow::{Result, anyhow};
 use cliclack::{confirm, input, intro, log, multiselect, note, outro, outro_cancel, select, spinner};
@@ -33,7 +35,7 @@ fn name_ok(s: &str) -> Result<(), &'static str> {
 }
 
 fn invite_ok(s: &str) -> Result<(), &'static str> {
-    if s.contains("tincan1") || invite::normalize(s).is_some() {
+    if crate::team::Ticket::is_ticket(s) || invite::normalize(s).is_some() {
         Ok(())
     } else {
         Err("paste the team link your friend sent")
@@ -59,7 +61,7 @@ pub async fn onboard(
     intro(format!(" {CLI} "))?;
     let link = Link::new(None);
     if let Ok(t) = link.call::<TeamInfo>(Request::Team).await {
-        log::info(format!("You're in team {} as {} on {}.", t.name, t.person, t.machine))?;
+        log::info(crate::shown(&format!("You're in team {} as {} on {}.", shown_name(&t.name), t.person, t.machine)))?;
         outro(format!("`{CLI}` shows who's around; `{CLI} invite` gives you the team link."))?;
         return Ok(());
     }
@@ -84,11 +86,11 @@ pub async fn onboard(
         let sp = spinner();
         sp.start("Creating the team...");
         let t: TeamInfo = link
-            .call(Request::CreateTeam { name, person, relay: None })
+            .call(Request::CreateTeam { name, person, relay: None, proof: None })
             .await
-            .inspect_err(|e| sp.error(format!("{e:#}")))?;
+            .inspect_err(|e| sp.error(crate::shown(&format!("{e:#}"))))?;
         crate::wait_exit(crate::daemon_pid()).await;
-        sp.stop(format!("Created team {}. You are {} on {}.", t.name, t.person, t.machine));
+        sp.stop(crate::shown(&format!("Created team {}. You are {} on {}.", shown_name(&t.name), t.person, t.machine)));
     } else {
         let mut invite = invite;
         loop {
@@ -101,15 +103,23 @@ pub async fn onboard(
             };
             let sp = spinner();
             sp.start("Joining...");
-            match link.call::<TeamInfo>(Request::Join { ticket: text.clone(), person: person.clone() }).await {
+            match link
+                .call::<TeamInfo>(Request::Join { ticket: text.clone(), person: person.clone(), proof: None })
+                .await
+            {
                 Ok(t) => {
                     crate::wait_exit(crate::daemon_pid()).await;
-                    sp.stop(format!("Joined team {} as {} on {}.", t.name, t.person, t.machine));
+                    sp.stop(crate::shown(&format!(
+                        "Joined team {} as {} on {}.",
+                        shown_name(&t.name),
+                        t.person,
+                        t.machine
+                    )));
                     break;
                 }
                 Err(e) if e.to_string().starts_with("already in team") => {
                     let why = e.to_string();
-                    sp.error(format!("You're {}.", why.split(". To switch").next().unwrap_or(&why)));
+                    sp.error(crate::shown(&format!("You're {}.", why.split(". To switch").next().unwrap_or(&why))));
                     if !confirm("Leave it and join this team instead?").initial_value(false).interact()? {
                         return Err(anyhow!("not joined; you're still in your old team"));
                     }
@@ -125,7 +135,7 @@ pub async fn onboard(
                     invite = Some(text);
                 }
                 Err(e) => {
-                    sp.error(format!("{e:#}"));
+                    sp.error(crate::shown(&format!("{e:#}")));
                     if !confirm("Try again?").initial_value(true).interact()? {
                         return Err(anyhow!("not joined"));
                     }
@@ -145,7 +155,7 @@ pub async fn onboard(
         println!("\n{url}\n");
     } else {
         if let Ok(t) = Link::new(None).call::<TeamInfo>(Request::Team).await {
-            note("Your team", render::team(&t).trim_end())?;
+            note("Your team", crate::shown(render::team(&t).trim_end()))?;
         }
         outro("You're in. Ask any of your agents: \"who's on the team?\"")?;
     }
@@ -189,7 +199,7 @@ pub async fn agents_and_preferences() -> Result<()> {
     let found = setup::detect(&exe);
     let chosen: Vec<&str> = if found.is_empty() {
         log::warning(format!(
-            "No coding agents found here (Claude Code, Codex, Grok CLI, Cursor, Gemini CLI, Copilot CLI, opencode, pi, DeepSeek Harness, Reason). Install one, then run `{CLI} setup`."
+            "No coding agents found here (Claude Code, Codex, Grok CLI, Cursor, ZCode Desktop, Gemini CLI, Copilot CLI, opencode, pi, DeepSeek Harness, Reason). Install one, then run `{CLI} setup`."
         ))?;
         Vec::new()
     } else {
@@ -241,20 +251,15 @@ pub async fn agents_and_preferences() -> Result<()> {
 pub async fn show_link(new: bool) -> Result<String> {
     let l: LinkInfo = Link::new(None).call(Request::Link { new }).await?;
     let copied = copy(&l.url);
-    let title = if copied {
-        format!("Team link for {} (on your clipboard)", l.team)
-    } else {
-        format!("Team link for {}", l.team)
-    };
+    let team = crate::shown(&shown_name(&l.team));
+    let title =
+        if copied { format!("Team link for {team} (on your clipboard)") } else { format!("Team link for {team}") };
     note(
         title,
         format!(
-            "Send it to your friends: one paste and their name, and they're in.\nIt works for everyone until `{CLI} link --new`."
+            "Send it as the invite line, Join the Reason Network: <link>: whoever pastes it to their agent joins.\nIt works for everyone until `{CLI} link --new`."
         ),
     )?;
-    if crate::managed() {
-        log::info("Teammates in your Reason workspace just run `reason network`; the link is for anyone else.")?;
-    }
     Ok(l.url)
 }
 
